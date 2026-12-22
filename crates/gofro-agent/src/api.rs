@@ -211,6 +211,7 @@ struct Health {
     dataplane_active: bool,
     vpn_enabled: bool,
     tunnel_active: bool,
+    core_active: bool,
     handshake_age_seconds: Option<u64>,
 }
 
@@ -238,6 +239,7 @@ async fn health(State(state): State<AppState>) -> Result<Health, ApiError> {
         dataplane_active: status.routing.dataplane_active,
         vpn_enabled: status.vpn_enabled,
         tunnel_active: status.tunnel_active,
+        core_active: status.core.is_some(),
         handshake_age_seconds: status.peer.and_then(|peer| peer.handshake_age_seconds),
     })
 }
@@ -406,14 +408,39 @@ where
     result.map_err(ApiError)
 }
 
-fn load_status(state: &AppState) -> Result<AgentStatus> {
+pub(crate) fn load_status(state: &AppState) -> Result<AgentStatus> {
     let config = state
         .config
         .lock()
         .map_err(|_| anyhow!("configuration lock poisoned"))?
         .clone();
     let tunnel_active = service_active(&state.interface)?;
-    let peer = if tunnel_active {
+    let core_only = crate::network::core_only()?;
+    let selected = config
+        .servers
+        .iter()
+        .find(|s| Some(&s.public_key) == config.active_server_key.as_ref());
+    let mut core = None;
+    let peer = if let Some(server) = selected.filter(|s| s.core.is_some()) {
+        if tunnel_active && config.vpn_enabled {
+            core = crate::network::core_status();
+        }
+        core.as_ref().map(|status| {
+            let authenticated = status
+                .has_responsive_lane()
+                .then_some(status.last_authenticated);
+            wireguard_status::PeerStatus {
+                public_key: server.public_key.clone(),
+                endpoint: Some(server.endpoint.clone()),
+                allowed_ips: vec!["0.0.0.0/0".into()],
+                latest_handshake: authenticated,
+                handshake_age_seconds: authenticated.map(|ts| status.updated.saturating_sub(ts)),
+                rx_bytes: status.rx_bytes,
+                tx_bytes: status.tx_bytes,
+                persistent_keepalive: None,
+            }
+        })
+    } else if tunnel_active && !core_only {
         wireguard_peers(&state.interface)?.into_iter().next()
     } else {
         None
@@ -430,10 +457,12 @@ fn load_status(state: &AppState) -> Result<AgentStatus> {
         update: update_status(config.auto_update_enabled),
         vpn_enabled: config.vpn_enabled,
         tunnel_active,
+        core_only,
         interface: state.interface.clone(),
         active_server_key: config.active_server_key,
         servers: config.servers.iter().map(ServerStatus::from).collect(),
         peer,
+        core,
         stats,
         history,
         routing: RoutingStatus {
@@ -549,6 +578,7 @@ mod tests {
                 dataplane_active: true,
                 vpn_enabled: true,
                 tunnel_active: true,
+                core_active: true,
                 handshake_age_seconds: Some(1),
             };
             assert_eq!(serde_json::to_value(&health).unwrap()["degraded"], degraded);

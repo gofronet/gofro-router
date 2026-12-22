@@ -5,6 +5,7 @@ export const serverSchema = z.object({
   endpoint: z.string(),
   public_key: z.string(),
   managed: z.boolean(),
+  core: z.boolean().optional(),
   emoji: z.string().optional(),
 });
 
@@ -203,6 +204,18 @@ export const statusSchema = z.object({
   }),
   vpn_enabled: z.boolean(),
   tunnel_active: z.boolean(),
+  core_only: z.boolean().default(false),
+  core: z.object({
+    connected: z.number().int().nonnegative(),
+    stalled: z.number().int().nonnegative().optional(),
+    sessions: z.number().int().nonnegative(),
+    dropped: z.number().int().nonnegative(),
+    dropped_invalid: z.number().int().nonnegative().optional(),
+    dropped_offline: z.number().int().nonnegative().optional(),
+    dropped_queue: z.number().int().nonnegative().optional(),
+    dropped_early: z.number().int().nonnegative().optional(),
+    ecn_marked: z.number().int().nonnegative().optional(),
+  }).optional(),
   interface: z.string(),
   active_server_key: z.string().nullable(),
   servers: z.array(serverSchema),

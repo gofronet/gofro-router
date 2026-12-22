@@ -9,6 +9,8 @@
 
     let {
         app,
+        coreOnly,
+        stale,
         running = $bindable(false),
         onadded,
         onclose,
@@ -17,13 +19,18 @@
             RouterState,
             "busy" | "actionError" | "bootstrapServer" | "resetHostPin"
         >;
+        coreOnly: boolean;
+        stale: boolean;
         running?: boolean;
-        onadded?: () => Promise<void>;
+        onadded?: () => void;
         onclose: () => void;
     } = $props();
 
     let name = $state("");
     let host = $state("");
+    let preferCore = $state(true);
+    const core = $derived(coreOnly || preferCore);
+    let serverName = $state("");
     let port = $state("22");
     let password = $state("");
     let result = $state<"idle" | "failed" | "complete">("idle");
@@ -49,7 +56,7 @@
 
     async function bootstrap(event: SubmitEvent) {
         event.preventDefault();
-        if (busy) return;
+        if (busy || stale) return;
         const sshPort = Number(port);
         if (
             !name.trim() ||
@@ -72,6 +79,12 @@
             error = target.error.issues[0].message;
             return;
         }
+        const dns = serverName.trim().toLowerCase();
+        if (core && (!dns.includes(".") || /^[0-9.]+$/.test(dns) ||
+            dns.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))) {
+            error = "Укажите доменное имя вашего сервера для TLS.";
+            return;
+        }
         error = "";
         attemptedTarget = { host: target.data, port: sshPort };
         running = true;
@@ -85,6 +98,7 @@
                 (stage) => {
                     if (!stages.includes(stage)) stages = [...stages, stage];
                 },
+                core ? dns : undefined,
             );
             result = completed ? "complete" : "failed";
             running = false;
@@ -95,7 +109,7 @@
         } finally {
             password = "";
         }
-        if (setup === "complete") await onadded?.();
+        if (setup === "complete") onadded?.();
     }
 
     async function resetHostPin() {
@@ -204,7 +218,7 @@
         >
     </div>
 {:else if setup !== "running"}
-    {#if error || app.actionError}
+    {#if setup === "failed" && (error || app.actionError)}
         <p class="error bootstrap-error" role="alert">
             {error || app.actionError}
         </p>
@@ -220,6 +234,20 @@
         </div>
     {/if}
     <form onsubmit={bootstrap}>
+        {#if !coreOnly}
+            <div class="segmented transport" role="group" aria-label="Транспорт">
+                <button type="button" aria-pressed={core} onclick={() => preferCore = true}>Gofro Core</button>
+                <button type="button" aria-pressed={!core} onclick={() => preferCore = false}>WireGuard</button>
+            </div>
+        {/if}
+        <p class="dialog-intro small">
+            {#if core}
+                Для Gofro Core (TLS 1.3) нужен отдельный VPS со свободным TCP-портом 443.
+                {#if !coreOnly}Если на VPS уже работает WireGuard, выберите его выше.{/if}
+            {:else}
+                Для существующего сервера WireGuard. Домен для TLS не требуется.
+            {/if}
+        </p>
         <label class="field">
             Название
             <input
@@ -229,6 +257,15 @@
                 autocomplete="off"
             />
         </label>
+        {#if core}
+            <label class="field">
+                Доменное имя VPS для TLS
+                <input bind:value={serverName} required maxlength="253"
+                    placeholder="vpn.example.org" autocomplete="off" autocapitalize="off" spellcheck="false" />
+                <span class="field-help">Мастер включит пересылку IPv4 и создаст закрытый центр сертификации на VPS.
+                    Для активного VPN роутер ежедневно проверяет сертификаты по SSH и продлевает их при необходимости.</span>
+            </label>
+        {/if}
         <label class="field">
             Публичный IPv4-адрес VPS
             <input
@@ -263,8 +300,11 @@
         <p class="field-help">
             Пароль используется только для настройки и не сохраняется.
         </p>
+        {#if setup === "idle" && error}
+            <p class="error" role="alert">{error}</p>
+        {/if}
         <div class="form-actions">
-            <button class="btn primary" type="submit" disabled={busy}>
+            <button class="btn primary" type="submit" disabled={busy || stale}>
                 {setup === "failed"
                     ? "Повторить настройку"
                     : "Настроить сервер"}
@@ -274,6 +314,8 @@
 {/if}
 
 <style>
+    .transport { display: flex; margin-bottom: 12px; }
+    .transport button { flex: 1; }
     .bootstrap-progress {
         border: 1px solid var(--border);
         border-radius: 10px;

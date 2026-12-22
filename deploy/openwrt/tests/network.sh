@@ -70,7 +70,7 @@ exit 0
 EOF
 cat > "$TMP/ipcalc.sh" <<'EOF'
 #!/bin/sh
-case "$1" in 192.168.44.7/24) echo NETWORK=192.168.44.0 ;; 172.22.7.1/24) echo NETWORK=172.22.7.0 ;; 10.202.0.5/24) echo NETWORK=10.202.0.0 ;; esac
+case "$1" in 192.168.44.7/24) echo NETWORK=192.168.44.0 ;; 172.22.7.1/24) echo NETWORK=172.22.7.0 ;; 10.202.0.5/24) echo NETWORK=10.202.0.0 ;; 10.202.1.5/24) echo NETWORK=10.202.1.0 ;; esac
 EOF
 chmod +x "$TMP/ubus" "$TMP/jsonfilter" "$TMP/uci" "$TMP/ipcalc.sh"
 export GOFRO_TEST_STATUS='{}' GOFRO_TEST_ADDRESS=192.168.44.7 GOFRO_TEST_PREFIX=24 GOFRO_TEST_DEVICE=br-home GOFRO_IPCALC="$TMP/ipcalc.sh"
@@ -78,6 +78,8 @@ PATH="$TMP:$PATH" sh "$SNAPSHOT" | grep -Fxq '{"device":"br-home","address":"192
 export GOFRO_TEST_ADDRESS=172.22.7.1 GOFRO_TEST_DEVICE=br-office
 PATH="$TMP:$PATH" sh "$SNAPSHOT" | grep -Fq '"device":"br-office"'
 export GOFRO_TEST_ADDRESS=10.202.0.5 GOFRO_TEST_DEVICE=br-lan
+if PATH="$TMP:$PATH" sh "$SNAPSHOT" >/dev/null 2>&1; then exit 1; fi
+export GOFRO_TEST_ADDRESS=10.202.1.5
 if PATH="$TMP:$PATH" sh "$SNAPSHOT" >/dev/null 2>&1; then exit 1; fi
 export GOFRO_TEST_ADDRESS=192.168.44.7 GOFRO_TEST_DEVICE=br-home
 reject() {

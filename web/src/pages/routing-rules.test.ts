@@ -1,7 +1,15 @@
-import { cloneRules, packRules, reorderRules } from "./routing-rules";
+import assert from "node:assert/strict";
+import { cloneRules, packRules, reorderRules, routeHost } from "./routing-rules";
 import type { RoutingConfig } from "../domain/models";
 
 declare function test(name: string, run: () => void): void;
+
+test("pasted web links use only the hostname in rules and previews", () => {
+  assert.equal(routeHost("  https://News.Example.org:8443/path?q=1#here  "), "news.example.org");
+  assert.equal(routeHost("example.org./path"), "example.org");
+  assert.equal(routeHost("192.0.2.1"), "192.0.2.1");
+  assert.equal(routeHost("тест.рф"), "xn--e1aybc.xn--p1ai");
+});
 
 const config: RoutingConfig = {
   mode: "all",

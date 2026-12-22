@@ -26,6 +26,7 @@ pub(crate) fn bootstrap(
     host: String,
     port: u16,
     password: String,
+    core_server_name: Option<String>,
     progress: &mut dyn FnMut(BootstrapStage),
 ) -> Result<()> {
     progress(BootstrapStage::Waiting);
@@ -41,6 +42,12 @@ pub(crate) fn bootstrap(
     validate_password(&password)?;
     normalize_server_name(&mut name)?;
     validate_target(&host, port)?;
+    if let Some(dns) = &core_server_name {
+        gofro_core::validate_dns_name(dns)?;
+    } else {
+        // Reject an unsupported installation before modifying the remote VPS.
+        crate::network::require_wireguard()?;
+    }
     progress(BootstrapStage::HostKey);
     let config = state
         .config
@@ -75,11 +82,26 @@ pub(crate) fn bootstrap(
             .context("invalid management key path")?,
     ])?;
     let known_hosts = known_hosts(&state.management_dir, &host, port, &host_key)?;
-    let authorized = format!(
-        "restrict,command=\"/usr/local/sbin/gofro-managed\" {}",
-        public_key.trim()
-    );
-    let remote = bootstrap_script(&authorized);
+    let remote = if let Some(dns) = &core_server_name {
+        let key = public_key
+            .split_whitespace()
+            .nth(1)
+            .context("invalid SSH key")?;
+        let owner = openssl::sha::sha256(key.as_bytes())
+            .map(|b| format!("{b:02x}"))
+            .concat();
+        let authorized = format!(
+            "restrict,command=\"/usr/bin/python3 -I /opt/gofro-core/current/managed.py {owner}\" {}",
+            public_key.trim()
+        );
+        core_bootstrap_script(&authorized, &host, dns)
+    } else {
+        let authorized = format!(
+            "restrict,command=\"/usr/local/sbin/gofro-managed\" {}",
+            public_key.trim()
+        );
+        bootstrap_script(&authorized)
+    };
     progress(BootstrapStage::Connect);
     let result = password_ssh(&host, port, &known_hosts, &password, &remote, progress);
     let _ = fs::remove_file(&known_hosts);
@@ -94,6 +116,42 @@ pub(crate) fn bootstrap(
         "capabilities",
         None,
     )?;
+    if let Some(dns) = core_server_name {
+        let caps: serde_json::Value = serde_json::from_str(&capabilities)
+            .map_err(|_| anyhow!("некорректный ответ Gofro Core"))?;
+        if caps["core_protocol"] != 2 {
+            bail!("обновите серверный пакет Gofro Core");
+        }
+        progress(BootstrapStage::Profile);
+        // The restricted command returns the same owner identity on retries.
+        // Local save/probe failures never revoke another router's certificate.
+        let profile = key_ssh(
+            &host,
+            port,
+            &private_key,
+            &state.management_dir,
+            &host_key,
+            "create-router-profile",
+            None,
+        )?;
+        let mut server = parse_server_profile(name, &profile)
+            .map_err(|_| anyhow!("VPS вернул некорректный профиль Gofro Core"))?;
+        let client = server.core.as_ref().context("ожидается Gofro Core")?;
+        if !client.warp || client.server_name != dns || server.endpoint != format!("{host}:443") {
+            bail!("параметры владельца Gofro Core не соответствуют выбранному VPS");
+        }
+        {
+            let _apply = crate::network::lock_apply(state)?;
+            crate::network::probe_core(client)?;
+        }
+        progress(BootstrapStage::Save);
+        server.management = Some(ManagedServer {
+            host,
+            port,
+            host_key,
+        });
+        return controller::add_server(state, server);
+    }
     require_owner_protocol(&capabilities)?;
 
     progress(BootstrapStage::Profile);
@@ -184,10 +242,42 @@ fn enrollment_uncommitted(state: &AppState, private_key: &str) -> bool {
     })
 }
 
+fn core_bootstrap_script(authorized: &str, host: &str, dns: &str) -> String {
+    format!(
+        r#"set -eu
+printf 'GOFRO_STAGE inspect\n'
+[ ! -e /etc/gofro/version ] || exit 42
+if [ ! -s /opt/gofro-core/current/managed.py ]; then
+  [ ! -e /opt/gofro-core/current ] || exit 42
+  printf 'GOFRO_STAGE install\n'
+  installer=$(mktemp /tmp/gofro-core-install.XXXXXX)
+  trap 'rm -f "$installer"' EXIT
+  printf %s {} > "$installer"
+  bash "$installer" --core {} {} >&2 || exit 43
+fi
+jq -e --arg host {} --arg dns {} '.endpoint == $host and .server_name == $dns' /opt/gofro-core/managed/endpoint.json >/dev/null || exit 42
+systemctl is-active --quiet gofro-core.service || exit 43
+printf 'GOFRO_STAGE authorize\n'
+install -d -m 700 /root/.ssh
+touch /root/.ssh/authorized_keys
+chmod 600 /root/.ssh/authorized_keys
+grep -qxF {} /root/.ssh/authorized_keys || printf '\n%s\n' {} >> /root/.ssh/authorized_keys
+"#,
+        shell_quote(SERVER_INSTALLER),
+        shell_quote(host),
+        shell_quote(dns),
+        shell_quote(&format!("{host}:443")),
+        shell_quote(dns),
+        shell_quote(authorized),
+        shell_quote(authorized)
+    )
+}
+
 fn bootstrap_script(authorized: &str) -> String {
     format!(
         r#"set -eu
 printf 'GOFRO_STAGE inspect\n'
+[ ! -e /opt/gofro-core/current ] || exit 42
 compatible() {{
   [ -x /usr/local/bin/gofro-router-server ] &&
   [ -x /usr/local/sbin/gofro-managed ] &&
@@ -277,6 +367,7 @@ mod tests {
                 "1.1.1.1".into(),
                 22,
                 String::new(),
+                None,
                 &mut |stage| stages.push(stage),
             );
             let _ = sender.send((result, stages));
@@ -322,6 +413,68 @@ mod tests {
     }
 
     #[test]
+    fn core_bootstrap_is_idempotent_and_refuses_other_endpoints_and_legacy_servers() {
+        let fixture = Fixture::new();
+        let root = &fixture.root;
+        for dir in ["etc/gofro", "opt/gofro-core", "tmp", "root", "bin"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fake_ssh(
+            &root.join("bin"),
+            "systemctl",
+            "#!/bin/sh\n[ \"$*\" = 'is-active --quiet gofro-core.service' ]\n",
+        );
+        let installer = r#"set -eu
+[ "$*" = '--core 192.0.2.1 vpn.test' ]
+cd "$FIXTURE/opt/gofro-core"
+mkdir current managed
+echo ready >current/managed.py
+echo '{"endpoint":"192.0.2.1:443","server_name":"vpn.test"}' >managed/endpoint.json
+echo install >> "$FIXTURE/installs""#;
+        let run = |name| {
+            let script = core_bootstrap_script("restricted owner key", "192.0.2.1", name)
+                .replace(&shell_quote(SERVER_INSTALLER), &shell_quote(installer))
+                .replace("/opt/gofro-core/", "\"$FIXTURE\"/opt/gofro-core/")
+                .replace("/etc/", "\"$FIXTURE\"/etc/")
+                .replace("/root/", "\"$FIXTURE\"/root/")
+                .replace("/tmp/gofro", "\"$FIXTURE\"/tmp/gofro");
+            Command::new("bash")
+                .args(["-c", &script])
+                .env("FIXTURE", root)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        root.join("bin").display(),
+                        std::env::var("PATH").unwrap()
+                    ),
+                )
+                .output()
+                .unwrap()
+                .status
+                .code()
+        };
+        let marker = root.join("etc/gofro/version");
+        fs::write(&marker, "0.5.28\n").unwrap();
+        assert_eq!(run("vpn.test"), Some(42));
+        assert!(!root.join("installs").exists());
+        fs::remove_file(marker).unwrap();
+        assert_eq!(run("vpn.test"), Some(0));
+        assert_eq!(run("vpn.test"), Some(0));
+        assert_eq!(run("other.test"), Some(42));
+        assert_eq!(
+            fs::read_to_string(root.join("installs")).unwrap(),
+            "install\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("root/.ssh/authorized_keys"))
+                .unwrap()
+                .trim(),
+            "restricted owner key"
+        );
+    }
+
+    #[test]
     fn preflight_reuses_compatible_vps_and_rechecks_incompatible_release() {
         let fixture = Fixture::new();
         let root = &fixture.root;
@@ -362,6 +515,7 @@ mod tests {
         let installer = "printf '%s\\n' \"$*\" >> \"$FIXTURE/installs\"; printf 'secret installer output\\n'; [ ! -f \"$FIXTURE/upgrade\" ] || touch \"$FIXTURE/compatible\"; exit 0";
         let script = bootstrap_script("restricted public key")
             .replace(&shell_quote(SERVER_INSTALLER), &shell_quote(installer))
+            .replace("/opt/gofro-core/", "\"$FIXTURE\"/opt/gofro-core/")
             // Expand the fixture root in the shell so /tmp/gofro cannot rewrite it again.
             .replace("/usr/local/", "\"$FIXTURE\"/usr/local/")
             .replace("/etc/", "\"$FIXTURE\"/etc/")

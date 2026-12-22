@@ -6,9 +6,13 @@
   import Onboarding from "./pages/onboarding.svelte";
   import { Router } from "./router";
   import { RouterState } from "./stores/router-state.svelte";
-  import { initializeTheme } from "./stores/theme.svelte";
+  import { isDark, initializeTheme } from "./stores/theme.svelte";
 
   const app = new RouterState();
+  const dark = $derived(isDark());
+  $effect.pre(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  });
   setAppContext(app);
 
   onMount(() => {
@@ -18,6 +22,8 @@
     return () => app.stop();
   });
 </script>
+
+<svelte:head><meta name="theme-color" content={dark ? "#101112" : "#ffffff"} /></svelte:head>
 
 {#if app.authLoading}
   <main class="access-page" aria-live="polite"><div class="text-center"><span class="loader"></span><p class="muted mt-5">Проверяем доступ</p></div></main>

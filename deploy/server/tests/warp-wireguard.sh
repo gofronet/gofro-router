@@ -20,14 +20,16 @@ printf 'WG_INTERFACE=gt0\nWAN_INTERFACE=eth0\n' > "$STATE/network"
 chmod 600 "$STATE/network"
 ip netns add warp-test-router
 ip netns add warp-test-cloud
-ip link add gt0 type veth peer name router-lan
-ip link set router-lan netns warp-test-router
-ip address add 10.202.0.1/24 dev gt0
-ip link set gt0 up
-ip -n warp-test-router address add 10.202.0.6/24 dev router-lan
-ip -n warp-test-router address add 10.202.1.6/32 dev router-lan
-ip -n warp-test-router link set router-lan up
-ip -n warp-test-router route add default via 10.202.0.1
+if [[ -z ${CORE_BIN:-} ]]; then
+  ip link add gt0 type veth peer name router-lan
+  ip link set router-lan netns warp-test-router
+  ip address add 10.202.0.1/24 dev gt0
+  ip link set gt0 up
+  ip -n warp-test-router address add 10.202.0.6/24 dev router-lan
+  ip -n warp-test-router address add 10.202.1.6/32 dev router-lan
+  ip -n warp-test-router link set router-lan up
+  ip -n warp-test-router route add default via 10.202.0.1
+fi
 ip link add eth0 type veth peer name cloud-wan
 ip link set cloud-wan netns warp-test-cloud
 ip address add 203.0.113.1/24 dev eth0
@@ -61,7 +63,32 @@ Endpoint = warp-fixture.invalid:2408
 PersistentKeepalive = 25
 EOF
 read_network
-render_firewall | nft -f -
+if [[ -n ${CORE_BIN:-} ]]; then
+  # Carry both authorized source addresses over the production mTLS tunnel.
+  # shellcheck disable=SC2034
+  CORE=1
+  ip link add public type veth peer name outer netns warp-test-router
+  ip address add 192.0.2.1/24 dev public
+  ip link set public up
+  ip -n warp-test-router address add 192.0.2.2/24 dev outer
+  ip -n warp-test-router link set outer up
+  python3 "$ROOT/deploy/core/profiles.py" "$TMP/keys" init 192.0.2.1 vpn.test
+  python3 "$ROOT/deploy/core/profiles.py" "$TMP/keys" add 6 --warp
+  "$ROOT/deploy/core/firewall.sh" eth0
+  "$CORE_BIN" --server --config "$TMP/keys/server.json" --offload &
+  PIDS+=("$!")
+  ip netns exec warp-test-router "$CORE_BIN" --config "$TMP/keys/client-6.json" --offload --status "$TMP/router" &
+  PIDS+=("$!")
+  for _ in {1..100}; do
+    if grep -q '"connected":4,' "$TMP/router" 2>/dev/null; then break; fi
+    sleep .1
+  done
+  grep -q '"connected":4,' "$TMP/router"
+  ip -n warp-test-router address add 10.202.1.6/32 dev gt0
+  ip -n warp-test-router route add default dev gt0
+else
+  render_firewall | nft -f -
+fi
 network_up
 [[ -z $(ip -n gofro-warp route show default) ]]
 default_before=$(ip -4 route show default)
@@ -180,6 +207,9 @@ mount --bind "$TMP/etc" /etc
 systemctl() { [[ $* == daemon-reload ]]; }
 write_units
 write_units
+if [[ -n ${CORE_BIN:-} ]]; then
+  grep -Fxq 'PartOf=gofro-core.service' /etc/systemd/system/gofro-warp-network.service
+fi
 grep -Fxq 'ExecStopPost=/usr/local/sbin/gofro-warp disconnect gt0' /etc/systemd/system/gofro-warp.service
 cp /etc/systemd/system/gofro-warp.service "$TMP/unit-original"
 printf '# operator customization\n' >> /etc/systemd/system/gofro-warp.service

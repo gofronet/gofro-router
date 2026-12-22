@@ -1,0 +1,37 @@
+[package]
+name = "gofro-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gofro-core"
+required-features = ["engine"]
+
+[features]
+default = ["engine"]
+engine = ["dep:bytes", "dep:clap", "dep:futures-util", "dep:portable-atomic", "dep:rustls-openssl",
+          "dep:smoltcp", "dep:socket2", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:tun-rs"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes = { version = "1", optional = true }
+clap = { workspace = true, optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"], optional = true }
+portable-atomic = { version = "1", optional = true }
+smoltcp = { version = "0.14", default-features = false, features = ["proto-ipv4"], optional = true }
+socket2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+tun-rs = { version = "2.8.21", default-features = false, features = ["async_tokio"], optional = true }
+
+[target.'cfg(not(target_arch = "x86"))'.dependencies]
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"], optional = true }
+
+# The 32-bit OpenWrt bundle also runs on Pentium MMX. ring requires SSE2.
+[target.'cfg(target_arch = "x86")'.dependencies]
+tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
+rustls-openssl = { version = "0.4.2", default-features = false, features = ["vendored"], optional = true }

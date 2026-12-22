@@ -79,11 +79,11 @@ fresh() {
 		# shellcheck disable=SC2016
 		printf '\ncase "$1" in enable|disable) exit 0 ;; esac\n"$@"\n' >> "$FS/bundle/root/etc/init.d/$name"
 	done
-	for path in usr/bin/gofro-agent usr/bin/gofro-relay usr/libexec/gofro/network \
+	for path in usr/bin/gofro-agent usr/bin/gofro-core usr/bin/gofro-relay usr/libexec/gofro/network \
 		usr/libexec/gofro/mode usr/libexec/gofro/onboarding usr/libexec/gofro/service \
 		usr/libexec/gofro/tunnel usr/libexec/gofro/update usr/libexec/gofro/wifi \
 		usr/libexec/gofro/dns-flows \
-		etc/init.d/gofro-agent etc/init.d/gofro-relay etc/init.d/gofro-onboarding etc/init.d/gofro-updater \
+		etc/init.d/gofro-agent etc/init.d/gofro-core etc/init.d/gofro-relay etc/init.d/gofro-onboarding etc/init.d/gofro-updater \
 		etc/hotplug.d/iface/90-gofro-route; do
 		cp "$SOURCE/tests/fixtures/commands" "$FS/bundle/root/$path"
 		chmod 755 "$FS/bundle/root/$path"
@@ -111,6 +111,7 @@ upgrade() {
 	cp "$SOURCE/tests/fixtures/v0.5.15-mode" "$old/usr/libexec/gofro/mode"
 	# v15 has neither the transaction helper nor rollback finalization.
 	rm "$old/usr/libexec/gofro/transaction" "$old/usr/libexec/gofro/guard" "$old/etc/init.d/gofro-guard"
+	rm "$old/usr/bin/gofro-core" "$old/etc/init.d/gofro-core"
 	printf '#!/bin/sh\nexit 0\n' > "$old/etc/init.d/gofro-finalize"
 	ln -s "$old" "$FS/usr/lib/gofro/current"
 	# Match the symlinks an existing installation actually has.
@@ -208,6 +209,107 @@ GOFRO_RELEASE_URL=https://fixture.invalid sh "$FS/bundle/root/usr/sbin/gofro-upd
 grep -F 'tar:' "$FS/commands" | grep -Fq "$FS/usr/lib/gofro/.download."
 for workspace in "$FS/usr/lib/gofro"/.download.*; do [ ! -e "$workspace" ]; done
 printf 'PASS verified bootstrap downloads/extracts on persistent storage and cleans its workspace\n'
+core_only_check() {
+	[ "$(cat "$FS/etc/gofro/core-only")" = gt0 ]
+	[ ! -e "$FS/etc/wireguard" ]
+	[ ! -e "$FS/uci/network.gt0" ] && [ ! -e "$FS/uci/network.gt0.mtu" ]
+	[ ! -e "$FS/uci/firewall.gofro_vpn.network" ]
+	[ "$(uci get firewall.gofro_vpn.device)" = gt0 ]
+	[ "$(uci get firewall.gofro_vpn.masq)" = 1 ]
+	for path in usr/bin/gofro-relay etc/init.d/gofro-relay; do
+		[ ! -L "$FS/$path" ] && [ ! -e "$FS/$path" ]
+		[ ! -e "$FS/usr/lib/gofro/current/$path" ]
+	done
+	if grep -Eq '^wg:|^apk:.*(kmod-wireguard|wireguard-tools)|^gofro-relay:|^uci:commit network$' "$FS/commands"; then exit 1; fi
+}
+fresh core-only-bootstrap
+GOFRO_RELEASE_URL=https://fixture.invalid sh "$FS/bundle/root/usr/sbin/gofro-update" --install --core-only > "$FS/output" 2>&1
+grep -Eq '^apk:add .*kmod-tun' "$FS/commands"
+core_only_check
+[ "$(cat "$FS/etc/gofro/version")" = 0.5.16 ]
+printf 'PASS Core-only bootstrap installs TUN without WireGuard keys, packages, netifd or relay files\n'
+for marker in current openwrt-owned-v16 version; do
+	fresh "core-only-conflict-$marker"
+	case "$marker" in
+		current)
+			mkdir -p "$FS/usr/lib/gofro"
+			ln -s releases/missing "$FS/usr/lib/gofro/current" ;;
+		openwrt-owned-v16) : > "$FS/etc/gofro/openwrt-owned-v16" ;;
+		version)
+			printf '0.5.15\n' > "$FS/etc/gofro/version"
+			printf '0.5.15\n' > "$FS/etc/gofro/install-pending" ;;
+	esac
+	fails sh "$FS/bundle/install.sh" --core-only
+	grep -Fq 'requires a fresh installation' "$FS/output"
+	[ ! -e "$FS/etc/gofro/core-only" ]
+	if grep -Eq '^apk:|^uci:commit ' "$FS/commands"; then exit 1; fi
+done
+printf 'PASS Core-only refuses each existing installation marker before package or UCI changes\n'
+fresh core-only-pre-setup
+rm "$FS/bundle/root/usr/bin/gofro-relay" "$FS/bundle/root/etc/init.d/gofro-relay" "$FS/bin/wg"
+: > "$FS/kill-after-current"
+fails sh "$FS/bundle/install.sh" --core-only
+rm "$FS/kill-after-current"
+rmdir "$FS/tmp/gofro-install.lock"
+sh "$FS/bundle/install.sh" > "$FS/output" 2>&1
+core_only_check
+printf 'PASS Core-only choice survives a crash before setup with no relay in the bundle\n'
+fresh core-only-resume
+FAIL_MATCH='uci:set firewall.gofro_vpn.name=gofro_vpn'; export FAIL_MATCH
+fails sh "$FS/bundle/install.sh" --core-only
+unset FAIL_MATCH
+sh "$FS/bundle/install.sh" > "$FS/output" 2>&1
+core_only_check
+printf 'PASS Core-only installation survives an interrupted setup and an unflagged retry\n'
+core_only_previous() {
+	# Model an earlier Core release, including its pinned boot dependencies.
+	printf 'server\n' > "$FS/etc/gofro/onboarding-state"
+	printf 'password-hash\n' > "$FS/etc/gofro/admin-password"
+	old=$FS/usr/lib/gofro/releases/0.5.14
+	mv "$FS/usr/lib/gofro/releases/0.5.16" "$old"
+	ln -sfn "$old" "$FS/usr/lib/gofro/current"
+	for path in usr/libexec/gofro/guard usr/libexec/gofro/dns-flows etc/init.d/gofro-guard; do
+		ln -sf "$old/$path" "$FS/$path"
+	done
+	printf '0.5.14\n' > "$FS/etc/gofro/version"
+}
+core_only_previous
+uci set network.gt0=interface
+fails sh "$FS/bundle/install.sh" --update
+grep -Fq 'Core-only installation conflicts' "$FS/output"
+[ "$(readlink "$FS/usr/lib/gofro/current")" = "$old" ]
+uci delete network.gt0
+rm -f "$FS/failed"
+FAIL_MATCH='uci:set firewall.gofro_vpn.masq=1'; export FAIL_MATCH
+fails sh "$FS/bundle/install.sh" --update
+unset FAIL_MATCH
+[ -e "$FS/failed" ]
+[ "$(readlink "$FS/usr/lib/gofro/current")" = "$old" ]
+[ ! -e "$FS/etc/gofro/update-previous" ]
+core_only_check
+fresh core-only-update
+sh "$FS/bundle/install.sh" --core-only > "$FS/output" 2>&1
+core_only_previous
+: > "$FS/core-selected"
+: > "$FS/core-running"
+sh "$FS/bundle/install.sh" --update > "$FS/output" 2>&1
+[ -e "$FS/core-running" ] && [ "$(cat "$FS/etc/gofro/version")" = 0.5.16 ]
+core_only_check
+printf 'PASS Core-only update refuses a foreign network, rolls back and upgrades without a netifd tunnel\n'
+fresh core-only-recovery
+sh "$FS/bundle/install.sh" --core-only > "$FS/output" 2>&1
+core_only_previous
+: > "$FS/kill-after-current"
+fails sh "$FS/bundle/install.sh" --update
+rm "$FS/kill-after-current"
+rmdir "$FS/tmp/gofro-install.lock"
+[ -s "$FS/etc/gofro/update-previous" ]
+sh "$FS/etc/rc.d/S08gofro-recover" boot
+sh "$FS/etc/rc.d/S99gofro-finalize" boot
+[ "$(readlink "$FS/usr/lib/gofro/current")" = "$old" ]
+[ ! -e "$FS/etc/gofro/update-previous" ]
+core_only_check
+printf 'PASS Core-only boot recovery restores the previous release without relay or network commits\n'
 fresh insufficient-memory
 printf 'MemTotal: 49151 kB\n' > "$FS/proc/meminfo"
 fails sh "$FS/bundle/install.sh"
@@ -220,6 +322,22 @@ sh "$FS/bundle/install.sh" --update > "$FS/output" 2>&1
 [ "$(cat "$FS/etc/gofro/version")" = 0.5.16 ]
 if grep -Eq '^apk:(update|add)' "$FS/commands"; then exit 1; fi
 printf 'PASS installed update dependencies skip repository loading on the 64 MiB path\n'
+upgrade active-core
+ln -s ../init.d/gofro-recover "$FS/etc/rc.d/S8gofro-recover"
+cp "$FS/bundle/root/etc/init.d/gofro-core" "$old/etc/init.d/gofro-core"
+cp "$FS/bundle/root/usr/bin/gofro-core" "$old/usr/bin/gofro-core"
+uci add_list firewall.gofro_vpn.device=gt0
+: > "$FS/core-selected"
+: > "$FS/core-running"
+sh "$FS/bundle/install.sh" --update > "$FS/output" 2>&1
+grep -Fxq 'gofro-core:stop:0.5.15' "$FS/services"
+grep -Fxq 'START=08' "$FS/etc/rc.d/S08gofro-recover"
+[ ! -L "$FS/etc/rc.d/S8gofro-recover" ]
+grep -Fxq 'ip:link show gt0' "$FS/commands"
+[ -e "$FS/core-running" ] && [ "$(cat "$FS/etc/gofro/version")" = 0.5.16 ]
+[ "$(uci -q get firewall.gofro_vpn.device)" = gt0 ]
+[ "$(uci -q get network.gt0.mtu)" = 1379 ]
+printf 'PASS active Core update stops the old process and validates TUN MTU separately from UCI\n'
 for install_mode in install update; do
 	if [ "$install_mode" = install ]; then fresh nonexecutable-preflight-install; else upgrade nonexecutable-preflight-update; fi
 	helper=$FS/bundle/root/usr/libexec/gofro/transaction
@@ -283,8 +401,12 @@ if grep -Eq '^(apk:|uci:(set|add_list|del_list|commit)|gofro-agent:stop)' "$FS/c
 [ ! -d "$FS/usr/lib/gofro/releases/0.5.16" ]
 printf 'PASS mixed legacy DNS refuses before mutation\n'
 
-for service in agent relay; do
+for service in agent relay core; do
 	upgrade "persistent-$service-stop"
+	if [ "$service" = core ]; then
+		# Exercise the additional stop fence on an upgrade from a Core-capable release.
+		cp "$FS/bundle/root/etc/init.d/gofro-core" "$old/etc/init.d/gofro-core"
+	fi
 	FAIL_MATCH="gofro-$service:stop" FAIL_ALWAYS=1; export FAIL_MATCH FAIL_ALWAYS
 	fails sh "$FS/bundle/install.sh" --update
 	# Both the forward attempt and EXIT rollback must honor the failed lifecycle fence.

@@ -85,7 +85,8 @@ case "$network" in ''|*[!0-9.]*|.*|*..*|*.) die 'cannot derive canonical LAN sub
 subnet="$network/$prefix"
 overlap="$(awk -v ip="$address" -v prefix="$prefix" 'BEGIN {
  split(ip,a,"."); value=a[1]*16777216+a[2]*65536+a[3]*256+a[4]; size=2^(32-prefix); first=int(value/size)*size; last=first+size-1
- if ((first <= 181010687 && last >= 181010432) || (first <= 3323199487 && last >= 3323068416)) print "yes"
+ # 10.202.0.0/23 (VPN and WARP source addresses) and 198.18.0.0/15 (FakeDNS)
+ if ((first <= 181010943 && last >= 181010432) || (first <= 3323199487 && last >= 3323068416)) print "yes"
 }')"
 [ -z "$overlap" ] || die "LAN subnet overlaps Gofro-reserved space: $subnet"
 

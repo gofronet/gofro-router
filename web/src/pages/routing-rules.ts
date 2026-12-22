@@ -1,5 +1,24 @@
 import type { DomainRule, IpRule, RouteTarget, RoutingConfig } from "../domain/models";
 
+export const targets = [
+  { value: "vpn", label: "Через VPN" },
+  { value: "warp", label: "VPN → WARP" },
+  { value: "direct", label: "Без VPN" },
+  { value: "block", label: "Блокировать" },
+] as const;
+
+// Both rule creation and route previews accept links pasted from the browser.
+export function routeHost(input: string): string {
+  const value = input.trim();
+  try {
+    const url = new URL(value.includes("://") ? value : `https://${value}`);
+    return url.hostname.toLowerCase().replace(/\.$/, "") || value;
+  } catch {
+    // Let the agent report validation errors for malformed hosts.
+    return value;
+  }
+}
+
 export type DraftRule =
   | { key: string; kind: "domain"; name: string; value: string; matcher: DomainRule["matcher"]["type"]; target: RouteTarget; enabled: boolean }
   | { key: string; kind: "ip"; name: string; value: string; matcher: IpRule["matcher"]["type"]; target: RouteTarget; enabled: boolean };

@@ -26,6 +26,7 @@ pub(super) struct BootstrapInput {
     host: String,
     port: u16,
     password: String,
+    core_server_name: Option<String>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +124,7 @@ pub(super) async fn bootstrap_server(
             input.host.trim().to_owned(),
             input.port,
             input.password,
+            input.core_server_name,
             progress,
         )?;
         load_status(&state).map_err(|_| anyhow!("VPS enrolled, but local status could not be read. Refresh the server list before retrying."))
@@ -339,6 +341,8 @@ mod tests {
 
     fn bootstrap_status() -> AgentStatus {
         AgentStatus {
+            core: None,
+            core_only: false,
             device_exclusions: vec![],
             version: env!("CARGO_PKG_VERSION"),
             update: UpdateStatus {

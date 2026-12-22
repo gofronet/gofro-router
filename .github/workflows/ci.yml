@@ -46,6 +46,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Core mTLS, live revocation, NAT, recovery and fail-closed routing
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables iproute2 wireguard-tools jq ethtool
+          bash deploy/core/tests/ci.sh
       - name: Dataplane, mode, exclusions, DNS, lifecycle and native UCI tests
         run: |
           cargo build --locked -p gofro-agent --bin gofro-agent
@@ -137,6 +142,7 @@ jobs:
             bash -n "$file"
           done
           shellcheck -s bash deploy/server/*.sh deploy/server/gofro-managed deploy/server/gofro-warp deploy/server/gofro-server-install deploy/server/tests/*.sh
+          shellcheck deploy/core/*.sh deploy/core/tests/*.sh
           bash deploy/server/tests/version.sh
           bash deploy/server/tests/managed.sh
           bash deploy/server/tests/warp.sh

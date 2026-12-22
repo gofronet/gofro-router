@@ -4,10 +4,10 @@ Gofro installs on official OpenWrt 25.12 without replacing the firmware. It is
 not tied to a router vendor or model: the bootstrap selects a signed static
 bundle from OpenWrt's `DISTRIB_ARCH`.
 
-This describes the next candidate, v0.5.25. The published signed v0.5.23 release
-remains the immutable, pinned baseline; new changes require a new candidate
-artifact. Download links select the published Latest, not unshipped workspace
-changes.
+Gofro Core requires v0.6.0 or later on both the router and the VPS. Download
+links select the published Latest. Check the version before migrating a working
+tunnel. See [release qualification](../../RELEASING.md) for staging unpublished
+packages and testing upgrades from pinned releases.
 
 Release bundles cover these OpenWrt package ABIs:
 
@@ -26,8 +26,8 @@ a validated OpenWrt logical `lan`, with a primary IPv4 address and a device
 separate from WAN/WAN6 (including bridge members). Its firewall zone must belong
 exclusively to logical `lan`, without extra device/subnet membership. A custom
 unique zone name is allowed; the literal zone name `lan` is not required, and
-`wan`/`wan6` are not allowed. LAN must not overlap reserved `10.202.0.0/24` or
-`198.18.0.0/15`. Allow about 32 MiB free on the filesystem containing `/usr/lib`
+`wan`/`wan6` are not allowed. LAN must not overlap reserved `10.202.0.0/23` or
+`198.18.0.0/15`. Budget at least 40 MiB free on the filesystem containing `/usr/lib`
 for the compact release, downloaded archive and extraction; an update needs
 this free space in addition to the installed release. The verified bootstrap
 downloads and extracts on persistent storage, then publishes the extracted root
@@ -50,10 +50,17 @@ is limited to 32,768 mappings; existing mappings continue to renew at that limit
 and larger pre-upgrade stores drain normally. Live addresses are never recycled
 to admit another mapping. The 24-hour connection grace remains in effect.
 
-Runtime uses at most two async workers, a 24-thread blocking pool and 512 KiB
+The agent uses at most two async workers, a 24-thread blocking pool and 512 KiB
 worker stacks. Four concurrent management requests are admitted; excess requests
 receive HTTP 503 with `Retry-After: 1`, while DNS and loopback health remain
 independent.
+
+Core runs as a separate process. With the compact profile or less than 192 MiB
+`MemTotal` it uses four TLS connections, one TUN queue and up to 256 queued
+datagrams per connection. Larger routers use eight connections, two TUN queues
+and up to 2048 datagrams per connection. Include kernel socket buffers and both
+processes in the RAM budget. Compact Core still needs hardware qualification
+on 64 MiB routers.
 
 Devices reporting less than 96 MiB `MemTotal` automatically use **compact**:
 one async worker, up to 16 blocking threads, 256 KiB worker stacks, eight DNS
@@ -101,6 +108,27 @@ router, run:
 tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && uclient-fetch -q -O "$tmp" https://github.com/gofronet/gofro-router/releases/latest/download/gofro-install && sh "$tmp" --install
 ```
 
+### Core-only installation
+
+On a fresh router with a verified Core-capable installer and release, use
+`sh gofro-install --install --core-only`. For an already verified local bundle,
+run `sh install.sh --core-only` in the bundle directory. The published installer
+must support this option before you can use it with `Latest`.
+
+This mode installs `kmod-tun`, binds the firewall zone to device `gt0`, and
+leaves the netifd network configuration alone. It skips `kmod-wireguard`,
+`wireguard-tools`, key generation and installation of the relay executable
+and init script. A pre-existing `gt0` or Gofro relay endpoint blocks setup.
+The panel reads `core_only` from `/api/status` before offering JSON import
+and Core VPS setup. The agent also rejects WireGuard imports, selection and
+legacy VPS setup, including requests from an older panel.
+Keep `/etc/gofro/core-only` in backups. Setup retries, updates and boot
+recovery use this marker. Do not create or remove it to switch modes.
+
+Use the ordinary installation if you need to import WireGuard profiles.
+Run `gofro-update` normally to upgrade an existing router. It keeps both
+transports available on installations that already support WireGuard.
+
 Successful installation prints a one-time setup code and its 15-minute expiry.
 Use the code to create the administrator and add a VPN profile or VPS from the
 Gofro panel. It does not create a setup SSID or change network configuration.
@@ -127,6 +155,21 @@ never forces `10.203.1.1` or any other LAN address.
 
 WAN can be DHCP behind another router or PPPoE. Existing PPPoE credentials and
 MTU stay in OpenWrt and are preserved, as are LAN, DHCP, Wi-Fi and LuCI settings.
+For [Gofro Core](../core/README.md), `gt0` is a userspace TUN with MTU 1500.
+TCP segmentation on the outer connection follows the WAN route. The agent
+sets the inner MSS limit to 1460 for Core and 1240 only for connections
+marked for WARP, in both directions. `kmod-tun`
+and the direct firewall device match are required even when netifd is down.
+The controller starts Core under procd after installing the routing guard;
+do not enable a separate boot-time Core instance. The runtime profile under
+`/tmp/gofro-core` is private and is recreated from the controller configuration.
+The optional `gofro.main.core_upload_mbps` limits outgoing inner IP traffic
+(default 0, unlimited). `gofro.main.core_lanes` selects 1–16 connections
+(default 8, fixed at 4 in compact mode). `gofro.main.core_tcp_cc` selects
+`system` (default), `cubic` or `bbr` for Core sockets. Unavailable algorithms
+fall back to the kernel default. Check system-wide sysctl settings if installing
+`kmod-tcp-bbr`. Settings take effect at the next Core start.
+
 The owned WireGuard interface defaults to MTU **1379** on both router and VPS.
 The shared relay budget includes 28 bytes of IPv4/UDP, 32 bytes of WireGuard and
 up to 41 bytes of relay overhead, fitting a 1480-byte uplink without fragments.
@@ -172,7 +215,7 @@ IPv4 GeoIP tag catalogs.
 
 ## VPN setup
 
-In **Panel -> Change password**, enter the current administrator password and
+In **Settings -> Security -> Change password**, enter the current administrator password and
 the new password twice. The new password requires at least eight Unicode
 characters and at most 128 UTF-8 bytes. A successful change keeps the current
 browser signed in with new session/CSRF cookies and invalidates other sessions.
@@ -197,7 +240,7 @@ DNS cleanup runs after enforcement is published. Its legacy-flow cleanup uses
 current LAN addresses (IPv4 and IPv6, including link-local, ULA and GUA), never
 client discovery/ARP. At early boot, a successful validated `ip -j link show`
 dump can prove the LAN device is absent. Marked-flow cleanup still runs; only
-address-based legacy cleanup is deferred until the device exists. Thus START=8
+address-based legacy cleanup is deferred until the device exists. Thus START=08
 pending recovery can finish before LAN creation with the guard armed. Genuine
 netlink/cleanup errors fail the operation rather than masquerading as zero
 matches. No whole-conntrack flush is used.
@@ -267,7 +310,7 @@ also requires coordinated maintenance before WAN forwarding resumes.
 a fake reload command. `tests/exclusions-netns.sh` exercises actual nft,
 conntrack and dual-stack packets in disposable Linux network namespaces.
 `tests/lifecycle-netns.sh` reads the exact v17 init from git commit `5132a7a`
-and exercises it with the new guard, pending START=8 recovery before LAN exists,
+and exercises it with the new guard, pending START=08 recovery before LAN exists,
 and a committed-record reload failure/retry against native dnsmasq.
 `tests/dns-netns.sh` retains all existing production-agent DNS, panel/LuCI and
 VIP checks and verifies the new shell-owned sets independently.
@@ -292,7 +335,9 @@ The existing production DNS suite additionally takes read-only `FIXTURES` and
 
 For a fresh x86_64 Debian or Ubuntu VPS, use **Servers -> New VPS** in the
 Gofro panel. Enter the IP address, SSH port and current root password, then
-start setup. The panel shows the actual connection and setup stages and any
+select a transport. The Core option requires a DNS name for TLS and TCP 443
+on the server. It needs a signed release containing the new server installer.
+The panel shows the actual connection and setup stages and any
 failure. Password SSH login as root must be enabled. A compatible configured
 server is reused without reinstalling it; incompatible servers require a
 compatible signed release. The root password is not saved.
@@ -302,7 +347,12 @@ connections, including after removing and re-adding the server. A changed key is
 rejected. First-use trust does not protect against interception of that first
 connection. Subsequent management uses a restricted SSH key.
 
-Re-adding a server creates a new router profile without deleting existing peers
+With Core, re-adding a VPS from the same SSH management key returns the existing
+owner profile. See [installation and migration](../core/README.md).
+
+### WireGuard compatibility
+
+Re-adding a WireGuard server creates a new router profile without deleting existing peers
 or friends. If setup is interrupted, check the router and VPS state before
 retrying: losing the progress connection does not cancel server-side setup.
 

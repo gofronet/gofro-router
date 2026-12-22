@@ -11,6 +11,9 @@ if [ "$INTERFACE" = lan ] && { [ "$ACTION" = ifup ] || [ "$ACTION" = ifupdate ];
 fi
 
 [ "$INTERFACE" = "$expected" ] || exit 0
+# A delayed netifd ifdown for the previous WireGuard interface must not
+# delete the route of the replacement TUN with the same name.
+[ ! -e /tmp/gofro-core/client.json ] || exit 0
 
 case "$ACTION" in
 	ifup|ifdown)

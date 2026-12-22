@@ -7,6 +7,23 @@ import {
 
 declare function test(name: string, run: () => void): void;
 
+test("Core status accepts old agents, preserves counters and excludes credentials", () => {
+  const server = { name: "Home", endpoint: "192.0.2.1:443", public_key: "core:example", managed: true };
+  assert.equal(serverSchema.parse(server).core, undefined);
+  assert.deepEqual(serverSchema.parse({ ...server, core: true, identity: { private_key: "secret" } }), { ...server, core: true });
+  const counters = { connected: 8, sessions: 16, dropped: 0 };
+  assert.equal(statusSchema.shape.core_only.parse(undefined), false);
+  assert.equal(statusSchema.shape.core_only.parse(true), true);
+  assert.equal(statusSchema.shape.core_only.safeParse("false").success, false);
+  assert.equal(statusSchema.shape.core.parse(undefined), undefined);
+  assert.deepEqual(statusSchema.shape.core.parse({ ...counters, revision: 1 }), counters);
+  const detailed = { ...counters, stalled: 1, dropped: 10, dropped_invalid: 1, dropped_offline: 2, dropped_queue: 3, dropped_early: 4, ecn_marked: 5 };
+  assert.deepEqual(statusSchema.shape.core.parse({ ...detailed, private_key: "secret" }), detailed);
+  assert.equal(statusSchema.shape.core.safeParse({ ...detailed, stalled: -1 }).success, false);
+  assert.equal(statusSchema.shape.core.safeParse({ ...detailed, dropped_queue: -1 }).success, false);
+  assert.equal(statusSchema.shape.core.safeParse({ ...counters, connected: -1 }).success, false);
+});
+
 test("device exclusions normalize unicast MACs and stay outside destination packs", () => {
   assert.equal(macSchema.parse(" 02:AB:cd:EF:01:23 "), "02:ab:cd:ef:01:23");
   for (const mac of ["00:00:00:00:00:01", "fe:ff:ff:ff:ff:ff"]) assert.ok(macSchema.safeParse(mac).success);

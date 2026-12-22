@@ -102,6 +102,7 @@ switch_current() {
 link_runtime() {
 	for path in \
 		usr/bin/gofro-agent \
+		usr/bin/gofro-core \
 		usr/bin/gofro-relay \
 		usr/libexec/gofro/mode \
 		usr/libexec/gofro/network \
@@ -122,11 +123,13 @@ link_runtime() {
 		etc/init.d/gofro-guard \
 		etc/init.d/gofro-onboarding \
 		etc/init.d/gofro-agent \
+		etc/init.d/gofro-core \
 		etc/init.d/gofro-relay \
 		etc/init.d/gofro-updater \
 		etc/init.d/gofro-finalize \
 		etc/hotplug.d/iface/90-gofro-route
 	do
+		if [ "$core_only" = 1 ] && [ "${path##*/}" = gofro-relay ]; then continue; fi
 		destination=/$path
 		mkdir -p "/$(dirname "$path")"
 		target=$CURRENT/$path
@@ -239,7 +242,8 @@ rollback_update() {
 	[ -n "$BACKUP" ] || return 1
 	rm -f /etc/gofro/update-restored || return 1
 	/etc/init.d/gofro-agent stop || return 1
-	/etc/init.d/gofro-relay stop || return 1
+	if [ -x /etc/init.d/gofro-core ]; then /etc/init.d/gofro-core stop || return 1; fi
+	[ "$core_only" = 1 ] || /etc/init.d/gofro-relay stop || return 1
 	transaction restore "$BACKUP" || return 1
 	/etc/init.d/firewall reload || return 1
 	[ "$(cat "$BACKUP/legacy-dns")" != 1 ] || /etc/init.d/dnsmasq restart || return 1
@@ -265,14 +269,21 @@ transaction() {
 configure_vpn_zone() {
 	interface="$(uci -q get gofro.main.interface || echo gt0)"
 	[ "$interface" = gt0 ] || return 1
-	[ "$(uci -q get network.gt0.proto)" = wireguard ] || return 1
 	[ "$(uci -q get firewall.gofro_vpn.name)" = gofro_vpn ] || return 1
-	mtu="$("$ROOTFS/usr/bin/gofro-relay" mtu)" || return 1
-	case "$mtu" in ''|*[!0-9]*) return 1 ;; esac
-	uci set "network.$interface.mtu=$mtu" || return 1
+	if [ "$core_only" = 0 ]; then
+		[ "$(uci -q get network.gt0.proto)" = wireguard ] || return 1
+		mtu="$("$ROOTFS/usr/bin/gofro-relay" mtu)" || return 1
+		case "$mtu" in ''|*[!0-9]*) return 1 ;; esac
+		uci set "network.$interface.mtu=$mtu" || return 1
+		uci commit network || return 1
+	fi
 	uci set firewall.gofro_vpn.mtu_fix='1' || return 1
 	uci set firewall.gofro_vpn.masq='1' || return 1
-	uci commit network || return 1
+	case "$(uci -q get firewall.gofro_vpn.device || :)" in
+		'') uci add_list firewall.gofro_vpn.device=gt0 || return 1 ;;
+		gt0) ;;
+		*) return 1 ;;
+	esac
 	uci commit firewall || return 1
 	/etc/init.d/firewall reload
 }
@@ -281,7 +292,7 @@ restart_services() {
 	/etc/init.d/gofro-guard enable || return 1
 	/etc/init.d/gofro-agent disable || return 1
 	/etc/init.d/gofro-agent enable || return 1
-	/etc/init.d/gofro-relay restart || return 1
+	[ "$core_only" = 1 ] || /etc/init.d/gofro-relay restart || return 1
 	/etc/init.d/gofro-agent restart
 }
 
@@ -315,7 +326,12 @@ status_healthy() {
 	[ "$vpn_enabled" = true ] || return 1
 	[ "$(jsonfilter -i "$STATUS_FILE" -e '@.tunnel_active' 2>/dev/null)" = true ] || return 1
 	interface="$(uci -q get gofro.main.interface || echo gt0)"
-	mtu="$(uci -q get "network.$interface.mtu")" || return 1
+	# UCI retains the old WireGuard MTU for switching back to a legacy profile.
+	if [ "$(jsonfilter -i "$STATUS_FILE" -e '@.core_active' 2>/dev/null)" = true ]; then
+		mtu=1500
+	else
+		mtu="$(uci -q get "network.$interface.mtu")" || return 1
+	fi
 	case "$mtu" in ''|*[!0-9]*) return 1 ;; esac
 	ip link show "$interface" | grep -q " mtu $mtu " || return 1
 	handshake_age="$(jsonfilter -i "$STATUS_FILE" -e '@.handshake_age_seconds' 2>/dev/null)"
@@ -328,7 +344,7 @@ healthy() {
 	while [ "$count" -lt 30 ]; do
 		if uclient-fetch -q -T 2 -O "$STATUS_FILE" 'http://127.0.0.1:8080/healthz' 2>/dev/null &&
 			status_healthy &&
-			{ [ ! -s /etc/gofro/relay-endpoint ] || /etc/init.d/gofro-relay running; }; then
+			{ [ "$core_only" = 1 ] || [ ! -s /etc/gofro/relay-endpoint ] || /etc/init.d/gofro-relay running; }; then
 			return 0
 		fi
 		count=$((count + 1))
@@ -366,11 +382,14 @@ PLATFORM="$(platform_for "${DISTRIB_ARCH:-}")" || die "unsupported OpenWrt archi
 MEMORY_KIB="$(awk '$1 == "MemTotal:" { print $2; exit }' /proc/meminfo)" || die 'router memory is unavailable'
 enough_memory "$MEMORY_KIB" || die 'at least 48 MiB RAM must be visible to OpenWrt (64 MiB device)'
 
+country=
+core_only=0
 case "$#:${1:-}" in
 	1:--update) mode=update ;;
-	0:) mode=install; country= ;;
+	0:) mode=install ;;
 	1:[A-Z][A-Z]) mode=install; country=$1 ;;
-	*) die 'usage: install.sh [COUNTRY] | install.sh --update' ;;
+	1:--core-only) mode=install; core_only=1 ;;
+	*) die 'usage: install.sh [COUNTRY | --core-only] | install.sh --update' ;;
 esac
 if [ -e /etc/gofro/onboarding-state ]; then
 	onboarding_state="$(cat /etc/gofro/onboarding-state)"
@@ -390,7 +409,7 @@ valid_version "$VERSION" || die 'bundle version is invalid'
 IFS= read -r TARGET < "$BUNDLE/TARGET" || die 'bundle has no TARGET'
 [ "$TARGET" = "$PLATFORM" ] || die 'bundle target does not match this router'
 [ "$(binary_version "$ROOTFS/usr/bin/gofro-agent")" = "$VERSION" ] || die 'gofro-agent version mismatch'
-[ "$(binary_version "$ROOTFS/usr/bin/gofro-relay")" = "$VERSION" ] || die 'gofro-relay version mismatch'
+[ "$(binary_version "$ROOTFS/usr/bin/gofro-core")" = "$VERSION" ] || die 'gofro-core version mismatch'
 for path in \
 	usr/sbin/gofro-update \
 	usr/libexec/gofro/update \
@@ -405,7 +424,7 @@ for path in \
 	etc/init.d/gofro-guard \
 	etc/init.d/gofro-onboarding \
 	etc/init.d/gofro-agent \
-	etc/init.d/gofro-relay \
+	etc/init.d/gofro-core \
 	etc/init.d/gofro-updater \
 	etc/init.d/gofro-finalize \
 	usr/libexec/gofro/transaction
@@ -416,6 +435,23 @@ done
 mkdir "$LOCK" 2>/dev/null || die 'another installation or update is running'
 LOCKED=1
 STATUS_FILE="$(mktemp /tmp/gofro-status.XXXXXX)"
+if [ -e /etc/gofro/core-only ]; then
+	[ "$(cat /etc/gofro/core-only)" = gt0 ] || die 'invalid Core installation marker'
+	core_only=1
+elif [ "$core_only" = 1 ]; then
+	if [ -L "$CURRENT" ] || [ -e /etc/gofro/openwrt-owned-v16 ] || [ -e /etc/gofro/version ]; then
+		die '--core-only requires a fresh installation'
+	fi
+fi
+if [ "$core_only" = 0 ]; then
+	[ "$(binary_version "$ROOTFS/usr/bin/gofro-relay")" = "$VERSION" ] || die 'gofro-relay version mismatch'
+	[ -f "$ROOTFS/etc/init.d/gofro-relay" ] || die 'bundle is missing etc/init.d/gofro-relay'
+elif [ ! -s "$PENDING" ]; then
+	if uci -q get network.gt0 >/dev/null || [ -e /etc/gofro/relay-endpoint ]; then
+		die 'Core-only installation conflicts with an existing gt0 network or relay endpoint'
+	fi
+	if [ "$mode" = install ] && [ -e /sys/class/net/gt0 ]; then die 'gt0 already exists'; fi
+fi
 sh "$ROOTFS/usr/libexec/gofro/transaction" panel-check || die 'panel DNS ownership validation failed'
 [ "$mode" != update ] || [ -s "$PENDING" ] || preflight_legacy_dns
 rm -rf "$RELEASES"/.[0-9]* "$APP_ROOT"/current.new.*
@@ -438,11 +474,13 @@ fi
 # Install security-validation dependencies before activation OR pending recovery.
 # OpenWrt does not ship stat by default; guard/transaction/service require it.
 if [ "$mode" = install ]; then
-	ensure_packages ca-bundle conntrack coreutils-stat dnsmasq firewall4 ip-full jq jsonfilter kmod-wireguard \
-		openssl-util openssh-client openssh-client-utils openssh-keygen sshpass uclient-fetch uhttpd wireguard-tools
+	set -- ca-bundle conntrack coreutils-stat dnsmasq firewall4 ip-full jq jsonfilter kmod-tun \
+		openssl-util openssh-client openssh-client-utils openssh-keygen sshpass uclient-fetch uhttpd
+	if [ "$core_only" = 0 ]; then set -- "$@" kmod-wireguard wireguard-tools; fi
+	ensure_packages "$@"
 else
 	[ -n "$previous" ] || die 'Gofro is not installed'
-	ensure_packages conntrack coreutils-stat ip-full jq jsonfilter openssh-client openssh-client-utils openssh-keygen sshpass
+	ensure_packages conntrack coreutils-stat ip-full jq jsonfilter kmod-tun openssh-client openssh-client-utils openssh-keygen sshpass
 fi
 
 if [ "${GOFRO_STAGED_BUNDLE:-}" = "$BUNDLE" ] &&
@@ -470,7 +508,7 @@ if [ "$previous" = "$release" ]; then
 		link_runtime
 		"$RECOVER_INIT" enable
 		/etc/init.d/gofro-onboarding enable
-		/etc/init.d/gofro-relay enable
+		[ "$core_only" = 1 ] || /etc/init.d/gofro-relay enable
 		/etc/init.d/gofro-agent enable
 		/etc/init.d/gofro-updater enable
 		/etc/init.d/gofro-finalize enable
@@ -486,7 +524,7 @@ if [ "$previous" = "$release" ]; then
 				die "Gofro $VERSION failed its health check"
 			fi
 		else
-		GOFRO_INSTALL_VERSION=$VERSION /usr/sbin/gofro-setup ${country:+"$country"}
+			GOFRO_INSTALL_VERSION=$VERSION /usr/sbin/gofro-setup ${country:+"$country"}
 		fi
 		echo "Gofro $VERSION installation resumed"
 		exit 0
@@ -502,6 +540,12 @@ fi
 
 mkdir -p "$RELEASES" /etc/gofro
 chmod 700 /etc/gofro
+if [ "$core_only" = 1 ] && [ ! -e /etc/gofro/core-only ]; then
+	# Persist the choice before publishing a release without the legacy files.
+	printf 'gt0\n' > /etc/gofro/core-only.new
+	mv -f /etc/gofro/core-only.new /etc/gofro/core-only
+	sync
+fi
 STAGING=$RELEASES/.$VERSION.$$
 rm -rf "$STAGING"
 if [ "$CONSUME_ROOT" = 1 ]; then
@@ -512,7 +556,12 @@ else
 	mkdir "$STAGING"
 	cp -R "$ROOTFS/." "$STAGING/"
 fi
-chmod 755 "$STAGING/usr/bin/gofro-agent" "$STAGING/usr/bin/gofro-relay" \
+if [ "$core_only" = 1 ]; then
+	rm -f "$STAGING/usr/bin/gofro-relay" "$STAGING/etc/init.d/gofro-relay"
+else
+	chmod 755 "$STAGING/usr/bin/gofro-relay"
+fi
+chmod 755 "$STAGING/usr/bin/gofro-agent" "$STAGING/usr/bin/gofro-core" \
 	"$STAGING/usr/sbin/gofro-setup" "$STAGING/usr/sbin/gofro-update" \
 	"$STAGING/usr/libexec/gofro/"* "$STAGING/etc/init.d/"* \
 	"$STAGING/etc/hotplug.d/iface/"*
@@ -533,7 +582,7 @@ if [ "$mode" = install ]; then
 	link_runtime
 	"$RECOVER_INIT" enable
 	/etc/init.d/gofro-onboarding enable
-	/etc/init.d/gofro-relay enable
+	[ "$core_only" = 1 ] || /etc/init.d/gofro-relay enable
 	/etc/init.d/gofro-agent enable
 	/etc/init.d/gofro-updater enable
 	/etc/init.d/gofro-finalize enable
@@ -549,11 +598,17 @@ ROLLBACK=$previous
 ln -sf "$release/etc/init.d/gofro-recover" "$RC_D/S08gofro-recover"
 ln -sf "$release/etc/init.d/gofro-finalize" "$RC_D/S99gofro-finalize"
 sync
+# Older rc.common installations created S8, which can run recovery again
+# after networking has started. Only retire our own link once S08 is durable.
+if [ "$(readlink "$RC_D/S8gofro-recover" 2>/dev/null || :)" = ../init.d/gofro-recover ]; then
+	rm -f "$RC_D/S8gofro-recover"
+fi
 rm -f "$RC_D/S89gofro-recover"
 write_pending "$previous" "$BACKUP"
 link_runtime
 /etc/init.d/gofro-agent stop || die 'cannot stop Gofro agent; update activation aborted'
-/etc/init.d/gofro-relay stop || die 'cannot stop Gofro relay; update activation aborted'
+if [ -x /etc/init.d/gofro-core ]; then /etc/init.d/gofro-core stop || die 'cannot stop Gofro Core'; fi
+[ "$core_only" = 1 ] || /etc/init.d/gofro-relay stop || die 'cannot stop Gofro relay; update activation aborted'
 # Pre-init must guard the attested OLD device; only full agent reconcile retires history.
 transaction attest "$BACKUP" || die 'cannot publish proven legacy routing history'
 switch_current "$release"

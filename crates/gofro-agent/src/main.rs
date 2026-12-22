@@ -245,6 +245,7 @@ async fn run(args: Args, limits: ResourceLimits) -> Result<()> {
         error!(%error, "network recovery failed; forwarding remains guarded, panel available for diagnostics");
     }
     drop(startup_apply);
+    tokio::spawn(managed::maintain_active_core(state.clone()));
     info!(health = %args.listen, https = %args.https_listen, tls_fingerprint, "Gofro agent started");
 
     let http = async {
@@ -297,7 +298,7 @@ fn validate_lan(lan: &LanContext) -> Result<()> {
     {
         bail!("LAN address must be a usable host in --lan-subnet");
     }
-    for reserved in ["10.202.0.0/24", "198.18.0.0/15"] {
+    for reserved in ["10.202.0.0/23", "198.18.0.0/15"] {
         let reserved = reserved.parse::<ipnet::Ipv4Net>()?;
         if lan.subnet.contains(&reserved.network()) || reserved.contains(&lan.subnet.network()) {
             bail!("LAN subnet overlaps reserved {reserved}");
@@ -354,6 +355,7 @@ mod tests {
             ("192.168.4.0", "192.168.4.0/24"),
             ("192.168.4.255", "192.168.4.0/24"),
             ("10.202.0.1", "10.202.0.0/24"),
+            ("10.202.1.1", "10.202.1.0/24"),
         ] {
             assert!(
                 validate_lan(&LanContext {

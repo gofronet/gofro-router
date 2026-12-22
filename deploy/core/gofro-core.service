@@ -1,0 +1,36 @@
+[Unit]
+Description=Gofro Core VPN server
+Wants=network-online.target
+After=network-online.target nftables.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+EnvironmentFile=/opt/gofro-core/current/environment
+ExecStartPre=/opt/gofro-core/current/gofro-core --server --check --config /opt/gofro-core/current/server.json
+ExecStartPre=/opt/gofro-core/current/firewall.sh ${WAN_INTERFACE}
+ExecStart=/opt/gofro-core/current/gofro-core --server --config /opt/gofro-core/current/server.json --queues 2 --queue 2048 --offload --status /run/gofro-core/status.json --rate-mbps ${RATE_MBPS} --tcp-cc ${TCP_CC}
+ExecStartPost=/opt/gofro-core/current/firewall.sh --ready
+ExecReload=/bin/kill -HUP $MAINPID
+RuntimeDirectory=gofro-core
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=15
+TimeoutStopSec=5
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+PrivateTmp=yes
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,8 @@
 #!/bin/sh /etc/rc.common
 # shellcheck disable=SC2034
 
-START=8
+# rc.common copies START verbatim into the boot symlink name.
+START=08
 
 recover_update() {
 	app_root=${APP_ROOT:-/usr/lib/gofro}
@@ -24,7 +25,8 @@ recover_update() {
 	[ -d "$backup" ] || return 1
 	# boot is also callable on a live router; native stop handles absent instances.
 	/etc/init.d/gofro-agent stop || return 1
-	/etc/init.d/gofro-relay stop || return 1
+	if [ -x /etc/init.d/gofro-core ]; then /etc/init.d/gofro-core stop || return 1; fi
+	[ -e "$state_dir/core-only" ] || /etc/init.d/gofro-relay stop || return 1
 	"$backup/restore" restore "$backup" || return 1
 
 	current_tmp=$app_root/current.new.$$
@@ -39,7 +41,7 @@ recover_update() {
 	# This witnesses persistent installer-state restoration, not runtime reconciliation.
 	printf '%s\n' "$previous" > "$state_dir/update-restored" || return 1
 	/etc/init.d/gofro-agent enable || return 1
-	/etc/init.d/gofro-relay enable || return 1
+	[ -e "$state_dir/core-only" ] || /etc/init.d/gofro-relay enable || return 1
 	sync
 }
 
@@ -47,9 +49,11 @@ boot() {
 	# Restore the release before networking.
 	if ! recover_update; then
 		/etc/init.d/gofro-agent stop
-		/etc/init.d/gofro-relay stop
 		/etc/init.d/gofro-agent disable
-		/etc/init.d/gofro-relay disable
+		if [ ! -e "$state_dir/core-only" ]; then
+			/etc/init.d/gofro-relay stop
+			/etc/init.d/gofro-relay disable
+		fi
 		return 1
 	fi
 }

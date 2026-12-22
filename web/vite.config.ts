@@ -33,7 +33,12 @@ export default defineConfig({
       const app = replaceOne(readFileSync(appPath, 'utf8'), './chart.js', `./chart.js?v=${chartHash}`);
       writeFileSync(appPath, app);
       const appHash = fingerprint('app.js', Buffer.from(app));
-      const cssHash = fingerprint('app.css', readFileSync(new URL('app.css', dist)));
+      // Distribute the OFL alongside the embedded Manrope subsets.
+      const cssPath = new URL('app.css', dist);
+      const license = readFileSync(new URL('./node_modules/@fontsource-variable/manrope/LICENSE', import.meta.url), 'utf8');
+      const css = `/*!\n${license}\n*/\n${readFileSync(cssPath, 'utf8')}`;
+      writeFileSync(cssPath, css);
+      const cssHash = fingerprint('app.css', Buffer.from(css));
       const htmlPath = new URL('index.html', dist);
       const html = replaceOne(
         replaceOne(readFileSync(htmlPath, 'utf8'), 'src="/app.js"', `src="/app.js?v=${appHash}"`),

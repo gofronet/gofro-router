@@ -113,6 +113,8 @@ pub(crate) struct ServerProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) client_private_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core: Option<gofro_core::Client>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) management: Option<ManagedServer>,
 }
 
@@ -158,6 +160,7 @@ pub(crate) struct ServerStatus {
     pub(crate) endpoint: String,
     pub(crate) public_key: String,
     pub(crate) managed: bool,
+    pub(crate) core: bool,
 }
 
 impl From<&ServerProfile> for ServerStatus {
@@ -168,6 +171,7 @@ impl From<&ServerProfile> for ServerStatus {
             endpoint: server.endpoint.clone(),
             public_key: server.public_key.clone(),
             managed: server.management.is_some(),
+            core: server.core.is_some(),
         }
     }
 }
@@ -336,10 +340,13 @@ pub(crate) struct AgentStatus {
     pub(crate) update: UpdateStatus,
     pub(crate) vpn_enabled: bool,
     pub(crate) tunnel_active: bool,
+    pub(crate) core_only: bool,
     pub(crate) interface: String,
     pub(crate) active_server_key: Option<String>,
     pub(crate) servers: Vec<ServerStatus>,
     pub(crate) peer: Option<PeerStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) core: Option<gofro_core::Status>,
     pub(crate) stats: LiveStats,
     pub(crate) history: Vec<HistoryPoint>,
     pub(crate) routing: RoutingStatus,

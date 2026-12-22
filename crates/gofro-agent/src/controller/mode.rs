@@ -71,7 +71,7 @@ pub(super) fn apply_network(state: &AppState, config: &ControllerConfig) -> Resu
     }
 }
 
-fn active_server(config: &ControllerConfig) -> Result<&ServerProfile> {
+pub(super) fn active_server(config: &ControllerConfig) -> Result<&ServerProfile> {
     let key = config
         .active_server_key
         .as_deref()

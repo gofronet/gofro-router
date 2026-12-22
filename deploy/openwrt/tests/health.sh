@@ -26,6 +26,7 @@ jsonfilter() {
 		'@.degraded') printf '%s\n' "$TEST_DEGRADED" ;;
 		'@.vpn_enabled') printf '%s\n' "$TEST_VPN" ;;
 		'@.tunnel_active') printf '%s\n' "$TEST_TUNNEL" ;;
+		'@.core_active') printf '%s\n' "${TEST_CORE:-false}" ;;
 		'@.handshake_age_seconds') printf '%s\n' "$TEST_HANDSHAKE_AGE" ;;
 		*) return 1 ;;
 	esac
@@ -127,3 +128,14 @@ TEST_MTU=1379
 if status_healthy; then exit 1; fi
 TEST_CONFIGURED_MTU=1379
 status_healthy
+
+# Core keeps the legacy MTU in UCI for rollback. Validate the TUN independently.
+TEST_CORE=true
+if status_healthy; then exit 1; fi
+TEST_MTU=1500
+status_healthy
+TEST_HANDSHAKE_AGE=
+if status_healthy; then exit 1; fi
+TEST_HANDSHAKE_AGE=30
+TEST_CORE=false
+if status_healthy; then exit 1; fi

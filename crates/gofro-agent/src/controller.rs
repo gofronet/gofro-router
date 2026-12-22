@@ -6,7 +6,9 @@ mod servers;
 pub(crate) use mode::reconcile;
 pub(crate) use mode::{reconcile_locked, set_mode};
 pub(crate) use routing::update_routing;
-pub(crate) use servers::{add_server, delete_server, import_server, select_server, update_server};
+pub(crate) use servers::{
+    add_server, delete_server, import_server, renew_core, select_server, update_server,
+};
 
 use std::sync::atomic::Ordering;
 
@@ -55,6 +57,27 @@ fn update_config(
     edit: impl FnOnce(&mut ControllerConfig) -> Result<Change>,
 ) -> Result<()> {
     let _apply = crate::network::lock_apply(state)?;
+    let mut next = state
+        .config
+        .lock()
+        .map_err(|_| anyhow!("configuration lock poisoned"))?
+        .clone();
+    if state.routing_degraded.load(Ordering::Relaxed) {
+        bail!("routing is degraded; full reconcile is required before configuration changes");
+    }
+    let change = edit(&mut next)?;
+    crate::config::normalize_exclusions(&mut next.device_exclusions)?;
+    // Keep serving DNS and forwarding through the current peer during a
+    // user-requested switch. The apply lock excludes concurrent writers.
+    // Boot reconciliation must also work before the WAN comes up.
+    let core = if matches!(change, Change::Network) && next.vpn_enabled {
+        mode::active_server(&next)?.core.as_ref()
+    } else {
+        None
+    };
+    if let Some(client) = core {
+        external("probe-core", || crate::network::probe_core(client))?;
+    }
     let _update = state.fake_dns.begin_update()?;
     let mut config = state
         .config
@@ -63,9 +86,6 @@ fn update_config(
     if state.routing_degraded.load(Ordering::Relaxed) {
         bail!("routing is degraded; full reconcile is required before configuration changes");
     }
-    let mut next = config.clone();
-    let change = edit(&mut next)?;
-    crate::config::normalize_exclusions(&mut next.device_exclusions)?;
     if matches!(change, Change::Config) {
         if let Err(error) = save(&state.config_path, &next) {
             if error.is::<crate::config::PublishedSaveError>() {
@@ -86,7 +106,7 @@ fn update_config(
     let mut previous_network = None;
     if matches!(change, Change::Network) {
         external("snapshot", || {
-            previous_network = Some(crate::network::Snapshot::capture(state)?);
+            previous_network = crate::network::Snapshot::capture(state)?;
             Ok(())
         })?;
     }
@@ -95,6 +115,11 @@ fn update_config(
     let result = (|| {
         if matches!(change, Change::Network) {
             external("network", || mode::apply_network(state, &next))?;
+            // The probe socket is temporary. Confirm a real data session
+            // before persisting a switch or retiring the previous credential.
+            if core.is_some() {
+                external("confirm-core", crate::network::confirm_core)?;
+            }
         }
         apply_policy(state, &next, &policy, &config.device_exclusions)?;
         save(&state.config_path, &next)

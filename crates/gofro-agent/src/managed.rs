@@ -79,7 +79,7 @@ pub(crate) fn create_profile(state: &AppState, public_key: &str) -> Result<Strin
         &private_key,
         &state.management_dir,
         &managed.host_key,
-        &format!("create-profile {}", endpoint(&managed.host)),
+        &profile_command(public_key, "create-profile", &managed.host),
         None,
     )
 }
@@ -91,8 +91,96 @@ pub(crate) fn status(state: &AppState, public_key: &str) -> Result<ManagedServer
 
 pub(crate) fn restart(state: &AppState, public_key: &str) -> Result<ManagedServerStatus> {
     let _operation = managed_lock(state)?;
+    if public_key.starts_with("core:") {
+        maintain_core(state, Some(public_key))?;
+    }
     managed_ssh_unlocked(state, public_key, "restart-vpn")?;
     status_unlocked(state, public_key).context(CommittedRefreshFailed)
+}
+
+fn renewal_command(client: &gofro_core::Client) -> Result<String> {
+    use openssl::{base64, sha, x509::X509};
+    let cert = X509::from_pem(client.identity.certificate.as_bytes())?;
+    Ok(format!(
+        "renew-router {}",
+        base64::encode_block(&sha::sha256(&cert.to_der()?))
+    ))
+}
+
+fn maintain_core(state: &AppState, selected: Option<&str>) -> Result<()> {
+    let server = {
+        let config = state
+            .config
+            .lock()
+            .map_err(|_| anyhow!("configuration lock poisoned"))?;
+        let key = selected.or_else(|| {
+            config
+                .active_server_key
+                .as_deref()
+                .filter(|_| config.vpn_enabled)
+        });
+        config
+            .servers
+            .iter()
+            .find(|s| {
+                Some(s.public_key.as_str()) == key && s.management.is_some() && s.core.is_some()
+            })
+            .cloned()
+    };
+    let Some(server) = server else { return Ok(()) };
+    // A previous rename may have succeeded without a durable directory sync.
+    // Acknowledge the saved certificate only after reconciliation has succeeded.
+    anyhow::ensure!(
+        !state.routing_degraded.load(Ordering::Relaxed),
+        "восстановите настройки маршрутизации перед продлением доступа"
+    );
+    let key = &server.public_key;
+    let request = renewal_command(server.core.as_ref().context("missing Core client")?)?;
+    let offer = managed_ssh_unlocked(state, key, &request)?;
+    if offer.trim().is_empty() {
+        return Ok(());
+    }
+    crate::controller::renew_core(state, &server, &offer)?;
+    // Read back the committed credential. If confirmation is interrupted,
+    // tomorrow's regular request also acknowledges the same certificate.
+    let ack = {
+        let config = state
+            .config
+            .lock()
+            .map_err(|_| anyhow!("configuration lock poisoned"))?;
+        let client = config
+            .servers
+            .iter()
+            .find(|s| s.public_key == *key)
+            .and_then(|s| s.core.as_ref())
+            .context("server removed during renewal")?;
+        renewal_command(client)?
+    };
+    managed_ssh_unlocked(state, key, &ack)?;
+    Ok(())
+}
+
+pub(crate) async fn maintain_active_core(state: AppState) {
+    use std::time::Duration;
+    let mut delay = 300;
+    loop {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let state = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _guard = state
+                .managed_operations
+                .try_lock()
+                .map_err(|_| anyhow!("VPS busy"))?;
+            maintain_core(&state, None)
+        })
+        .await;
+        delay = if matches!(result, Ok(Ok(()))) {
+            86400
+        } else {
+            tracing::warn!("Core certificate maintenance unavailable; retry in one hour");
+            3600
+        };
+    }
 }
 
 pub(crate) fn set_warp(
@@ -136,7 +224,7 @@ pub(crate) fn create_friend(
         &private_key,
         &state.management_dir,
         &managed.host_key,
-        &format!("create-friend {}", endpoint(&managed.host)),
+        &profile_command(public_key, "create-friend", &managed.host),
         Some(&input),
     )?;
     status_unlocked(state, public_key).context(CommittedRefreshFailed)
@@ -186,9 +274,21 @@ pub(crate) fn friend_profile(state: &AppState, public_key: &str, peer_key: &str)
         &private_key,
         &state.management_dir,
         &managed.host_key,
-        &format!("friend-profile {peer_key} {}", endpoint(&managed.host)),
+        &profile_command(
+            public_key,
+            &format!("friend-profile {peer_key}"),
+            &managed.host,
+        ),
         None,
     )
+}
+
+fn profile_command(public_key: &str, operation: &str, host: &str) -> String {
+    if public_key.starts_with("core:") {
+        operation.to_owned()
+    } else {
+        format!("{operation} {}", endpoint(host))
+    }
 }
 
 fn managed_lock(state: &AppState) -> Result<std::sync::MutexGuard<'_, ()>> {
@@ -282,7 +382,7 @@ fn managed_server(state: &AppState, public_key: &str) -> Result<(ManagedServer, 
 }
 
 fn managed_server_config(config: &ControllerConfig, public_key: &str) -> Result<ManagedServer> {
-    validate_peer_key(public_key)?;
+    validate_peer_key(public_key.strip_prefix("core:").unwrap_or(public_key))?;
     config
         .servers
         .iter()
@@ -295,7 +395,10 @@ fn managed_server_config(config: &ControllerConfig, public_key: &str) -> Result<
 
 pub(crate) fn parse_version(value: &str) -> Result<String> {
     let value = value.trim();
-    let Some(version) = value.strip_prefix("gofro-server ") else {
+    let Some(version) = value
+        .strip_prefix("gofro-server ")
+        .or_else(|| value.strip_prefix("gofro-core "))
+    else {
         bail!("unexpected server version output");
     };
     if version.is_empty()

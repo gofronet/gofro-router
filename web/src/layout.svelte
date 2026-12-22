@@ -1,70 +1,115 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-
-  import ChevronRight from "lucide-svelte/icons/chevron-right";
-  import House from "lucide-svelte/icons/house";
-  import Shield from "lucide-svelte/icons/shield";
-  import ListTree from "lucide-svelte/icons/list-tree";
+  import ChartNoAxesCombined from "lucide-svelte/icons/chart-no-axes-combined";
+  import Server from "lucide-svelte/icons/server";
+  import Route from "lucide-svelte/icons/route";
+  import MonitorSmartphone from "lucide-svelte/icons/monitor-smartphone";
   import Settings from "lucide-svelte/icons/settings";
-
+  import RefreshCw from "lucide-svelte/icons/refresh-cw";
+  import PanelLeftClose from "lucide-svelte/icons/panel-left-close";
+  import PanelLeftOpen from "lucide-svelte/icons/panel-left-open";
+  import X from "lucide-svelte/icons/x";
   import { getAppContext } from "./app-context";
   import { isActive, p, route } from "./router";
   import OperationWarning from "./components/operation-warning.svelte";
+  import Brand from "./components/brand.svelte";
+  import ThemeToggle from "./components/theme-toggle.svelte";
+  import LogoutButton from "./components/logout-button.svelte";
 
   let { children }: { children: Snippet } = $props();
-
   const navigation = [
-    { path: "/", label: "Обзор", icon: House, title: "Обзор" },
-    { path: "/servers", label: "Серверы", icon: Shield, title: "Серверы" },
-    { path: "/routing", label: "Правила", icon: ListTree, title: "Правила" },
-    { path: "/system", label: "Панель", icon: Settings, title: "Панель" },
+    { path: "/", label: "Обзор", icon: ChartNoAxesCombined },
+    { path: "/servers", label: "Серверы", icon: Server },
+    { path: "/routing", label: "Правила", icon: Route },
+    { path: "/devices", label: "Устройства", icon: MonitorSmartphone },
+    { path: "/system", label: "Настройки", icon: Settings },
   ] as const;
-
   const app = getAppContext();
   const status = $derived(app.hasStatus ? app.status : null);
-  const loading = $derived(app.loading);
-  const pollError = $derived(app.pollError);
-  const actionError = $derived(app.actionError);
-  const current = $derived(isActive("/server-management") ? navigation[1] : navigation.find((item) => isActive(item.path)) ?? navigation[0]);
+  const management = $derived(isActive("/server-management"));
+  const current = $derived(management ? navigation[1] : navigation.find(item => isActive(item.path)) ?? navigation[0]);
+  const stale = $derived(Boolean(app.pollError || app.statusUncertain || !status));
+  const routerState = $derived(app.pollError ? "Нет связи" : app.statusUncertain ? "Нет данных" : "Роутер на связи");
+  const rules = $derived(status?.routing.config);
+  let refreshing = $state(false);
+  let collapsed = $state(false);
+  try { collapsed = localStorage.getItem("gofro-sidebar") === "collapsed"; } catch { /* Optional preference */ }
+
+  function toggleSidebar() {
+    collapsed = !collapsed;
+    try { localStorage.setItem("gofro-sidebar", collapsed ? "collapsed" : "expanded"); } catch { /* Storage may be disabled */ }
+  }
+
+  async function refresh() {
+    refreshing = true;
+    try {
+      await Promise.all([app.refresh(), isActive("/devices") && app.refreshLanDevices()]);
+    } finally {
+      refreshing = false;
+    }
+  }
 </script>
 
-<svelte:head><meta name="theme-color" content="#f7f7f7" /></svelte:head>
-
-<a class="skip" href="#content" onclick={(event) => { event.preventDefault(); document.getElementById("content")?.focus(); }}>К содержимому</a>
-<aside class="sidebar" aria-label="Основная навигация">
-  <a class="brand" href={p("/")}>Gofro<span>VPN</span></a>
-  <nav class="nav-list">
+<a class="skip" href="#content" onclick={event => { event.preventDefault(); document.getElementById("content")?.focus(); }}>К содержимому</a>
+<!-- Svelte adaptation of https://21st.dev/@wensity/components/sidebar -->
+<header class="sidebar" data-collapsed={collapsed}>
+  <div class="sidebar-header">
+    <a class="brand-link" href={p("/")} aria-label="Gofro VPN — обзор"><Brand /></a>
+    <button class="icon-btn sidebar-toggle" type="button" aria-controls="sections" aria-expanded={!collapsed}
+      title={collapsed ? "Развернуть меню" : "Свернуть меню"} onclick={toggleSidebar}>
+      {#if collapsed}<PanelLeftOpen size={17} />{:else}<PanelLeftClose size={17} />{/if}
+    </button>
+  </div>
+  <nav class="navigation" id="sections" aria-label="Основная навигация">
     {#each navigation as item (item.path)}
       {@const Icon = item.icon}
-      <a class:active={current.title === item.title} class="nav-link" href={p(item.path)} aria-current={current.title === item.title ? isActive(item.path) ? "page" : "true" : undefined}><Icon class="icon" /><span>{item.label}</span></a>
+      {@const count = item.path === "/servers" ? status?.servers.length : item.path === "/routing" && rules ? rules.domain_rules.length + rules.ip_rules.length : null}
+      <a class="nav-link" href={p(item.path)} aria-label={collapsed ? item.label : undefined} title={collapsed ? item.label : undefined}
+        aria-current={current === item ? management ? "true" : "page" : undefined}>
+        <Icon class="icon" /><span>{item.label}</span>
+        {#if count != null}<span class="nav-count">{count}</span>{/if}
+      </a>
     {/each}
   </nav>
-</aside>
+  <div class="sidebar-actions">
+    <ThemeToggle sidebar />
+    <LogoutButton compact />
+  </div>
+  {#if status}
+    <div class="router-state" class:stale title={routerState}>
+      <span class="dot"></span>
+      <div class="router-info"><span>{routerState}</span><small>Gofro VPN {status.version}</small></div>
+      <button class="icon-btn" type="button" aria-label="Обновить состояние" title={isActive("/devices") ? "Обновить состояние и список устройств" : "Обновить состояние"}
+        disabled={refreshing || app.busy} onclick={refresh}><RefreshCw size={15} class={refreshing ? "motion-safe:animate-spin" : ""} /></button>
+    </div>
+  {/if}
+</header>
 
-<div class="workspace">
-  <header class="topbar">
-    <div class="breadcrumb"><span>Gofro VPN</span><ChevronRight class="icon" /><strong>{current.title}</strong></div>
-    <a class="brand mobile-brand" href={p("/")}>Gofro<span>VPN</span></a>
-  </header>
-  <main class="app-main" id="content" tabindex="-1">
-    <div class="page-heading"><h1>{current.title}</h1></div>
-    {#if pollError && status}<div class="notice" role="status">Нет свежих данных. Показано последнее состояние: {pollError}</div>{/if}
-    {#if actionError}<div class="notice error" role="alert"><strong>Операция требует внимания.</strong> {actionError} <button class="btn ghost" type="button" onclick={app.clearActionError}>Закрыть</button></div>{/if}
-    {#if !(isActive("/server-management") && app.warningServerKey === route.search.server)}<OperationWarning />{/if}
-    {#if status?.routing.degraded}<div class="notice error" role="alert">Не удалось восстановить маршрутизацию. Сохранённые правила могут не соответствовать действующим. Повторно сохраните правила.</div>{/if}
-    {#if loading}
-    <section class="grid min-h-[55vh] place-items-center text-center" aria-live="polite"><div><span class="loader"></span><p class="mt-5"><strong>Подключаемся к Gofro VPN</strong></p><p class="muted mt-2">Получаем состояние VPN</p></div></section>
-    {:else if !status}
-      <section class="panel mx-auto mt-8 max-w-xl p-8 text-center" role="alert"><h2>Устройство не отвечает</h2><p class="muted mt-2">{pollError || "Не удалось получить состояние контроллера."}</p><button class="btn primary mt-6" type="button" onclick={app.refresh}>Повторить</button></section>
-    {:else}
-      {@render children()}
+<main class="app-main" id="content" tabindex="-1">
+  {#if !status || app.loading}<h1 class="sr-only">{current.label}</h1>{/if}
+  {#if app.loading}
+    <section class="grid min-h-[50dvh] place-items-center text-center" role="status">
+      <div><span class="loader"></span><p class="muted mt-4">Получаем данные роутера…</p></div>
+    </section>
+  {:else if !status}
+    <section class="panel empty mx-auto max-w-xl" role="alert">
+      <h2>Роутер не отвечает</h2>
+      <p>{app.pollError || "Проверьте подключение к сети роутера."}</p>
+      <button class="btn primary mt-6" type="button" disabled={refreshing} onclick={refresh}>Повторить</button>
+    </section>
+  {:else}
+    {#if app.pollError}
+      <div class="notice warning" role="status">Данные устарели. {app.pollError} <button class="text-link" disabled={app.busy || refreshing} onclick={refresh}>Повторить</button></div>
     {/if}
-  </main>
-</div>
-
-<nav class="mobile-nav" aria-label="Основная навигация">
-  {#each navigation as item (item.path)}
-    {@const Icon = item.icon}
-    <a class:active={current.title === item.title} href={p(item.path)} aria-current={current.title === item.title ? isActive(item.path) ? "page" : "true" : undefined}><Icon class="icon" /><span>{item.label}</span></a>
-  {/each}
-</nav>
+    {#if app.actionError}
+      <div class="notice error alert-row" role="alert">{app.actionError}
+        <button class="icon-btn" aria-label="Закрыть сообщение" type="button" onclick={app.clearActionError}><X class="icon" /></button>
+      </div>
+    {/if}
+    {#if !(management && app.warningServerKey === route.search.server)}<OperationWarning />{/if}
+    {#if status.routing.degraded}
+      <div class="notice error" role="alert">Не удалось восстановить маршрутизацию. Сохранённые правила могут не соответствовать действующим. Повторно сохраните правила.</div>
+    {/if}
+    {@render children()}
+  {/if}
+</main>

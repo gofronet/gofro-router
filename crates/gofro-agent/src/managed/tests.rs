@@ -8,7 +8,7 @@ use std::{
     process::ExitStatus,
 };
 
-pub(super) const KEY: &str =
+pub(crate) const KEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEwCks2omLrfMrS1du13ol2Iwo4CoDhME50jxaLI7Mdq";
 
 pub(crate) struct Fixture {
@@ -77,6 +77,7 @@ impl Fixture {
             public_key: format!("{}=", "A".repeat(43)),
             client_tunnel_address: Some("10.202.0.2/32".into()),
             client_private_key: Some(format!("{}=", "B".repeat(43))),
+            core: None,
             management: Some(ManagedServer {
                 host: "1.1.1.1".into(),
                 port: 22,
@@ -241,6 +242,7 @@ fn unmanaged_servers_are_rejected_before_ssh() {
             public_key: key.into(),
             client_tunnel_address: None,
             client_private_key: None,
+            core: None,
             management: None,
         }],
         routing: crate::model::RoutingConfig::default(),
