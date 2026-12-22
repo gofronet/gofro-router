@@ -192,7 +192,7 @@ def main():
         print('{"core_protocol":2}')
         return
     if command == "update":
-        run(HERE / "gofro-server-install", "--core-update", timeout=900)
+        run(HERE / "gofro-server-install", "--update", timeout=900)
         return
     with (ROOT / "install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -203,7 +203,7 @@ def main():
         elif command == "restart-vpn":
             run("systemctl", "restart", UNIT)
         elif command in ("enable-warp", "disable-warp"):
-            run(WARP, "enable-core" if command == "enable-warp" else "disable", "gt0", timeout=900)
+            run(WARP, "enable" if command == "enable-warp" else "disable", "gt0", timeout=900)
         else:
             result = dispatch(command, sys.argv[1])
             if result is not None:

@@ -5,7 +5,6 @@ export const serverSchema = z.object({
   endpoint: z.string(),
   public_key: z.string(),
   managed: z.boolean(),
-  core: z.boolean().optional(),
   emoji: z.string().optional(),
 });
 
@@ -204,8 +203,10 @@ export const statusSchema = z.object({
   }),
   vpn_enabled: z.boolean(),
   tunnel_active: z.boolean(),
-  core_only: z.boolean().default(false),
+  authenticated_age_seconds: z.number().int().nonnegative().nullable(),
   core: z.object({
+    rx_bytes: z.number().int().nonnegative(),
+    tx_bytes: z.number().int().nonnegative(),
     connected: z.number().int().nonnegative(),
     stalled: z.number().int().nonnegative().optional(),
     sessions: z.number().int().nonnegative(),
@@ -220,16 +221,6 @@ export const statusSchema = z.object({
   active_server_key: z.string().nullable(),
   servers: z.array(serverSchema),
   ap: apStatusSchema.optional().default({ networks: [], address: "", domain: "" }),
-  peer: z.object({
-    public_key: z.string(),
-    endpoint: z.string().nullable(),
-    allowed_ips: z.array(z.string()),
-    latest_handshake: z.number().nullable(),
-    handshake_age_seconds: z.number().nullable(),
-    rx_bytes: z.number(),
-    tx_bytes: z.number(),
-    persistent_keepalive: z.number().nullable(),
-  }).nullable(),
   stats: z.object({
     rx_bps: z.number(),
     tx_bps: z.number(),

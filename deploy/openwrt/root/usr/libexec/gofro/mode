@@ -32,7 +32,7 @@ if ! flock -n 9; then
 	esac
 fi
 # Core may have taken over gt0 during hotplug's LAN lookup. Only the
-# controller can publish its route; a late WireGuard ifdown must leave it alone.
+# controller can publish its route. Ignore delayed netifd events.
 if [ "${GOFRO_HOTPLUG:-}" = 1 ] && [ -e /tmp/gofro-core/client.json ]; then
 	exit 0
 fi
@@ -49,19 +49,6 @@ Dump terminated' ] || die "cannot read table 100: $routes"
 # Numeric output avoids rt_protos/rt_tables aliases (186 is normally "bgp").
 # iproute2 normally omits the default protocol, boot (3).
 routes="$(printf '%s\n' "$routes" | normalize | sed 's/ proto 3 / /; s/ proto 3$//')"
-# Installer attestation, NOT a user LAN setting. Written only after proving a
-# v0.5.15 installation and snapshotting its old UCI LAN, before replacing it.
-history=${GOFRO_ROUTING_LEGACY:-/etc/gofro/routing-legacy.json}
-old_device=; old_subnet=
-if [ -e "$history" ]; then
-	[ "$(jsonfilter -i "$history" -e '@.version')" = 0.5.15 ] || die 'invalid legacy routing version'
-	old_device="$(jsonfilter -i "$history" -e '@.device')"
-	old_subnet="$(jsonfilter -i "$history" -e '@.subnet')"
-	case "$old_device" in ''|*[!A-Za-z0-9_.-]*|????????????????*) die 'invalid legacy device' ;; esac
-	case "$old_subnet" in ''|*[!0-9./]*|*/*/*|/*|*/) die 'invalid legacy subnet' ;; esac
-	valid_subnet "$old_subnet" || die 'invalid legacy subnet'
-	[ "$old_device" = "$lan_device" ] || die "LAN device change from $old_device to $lan_device requires maintenance; automatic migration is unsupported"
-fi
 for priority in 80 81; do
 	case "$priority" in
 		80) identity='80: from all fwmark 0x10000/0x30000 lookup 254' ;;
@@ -70,37 +57,15 @@ for priority in 80 81; do
 	actual="$(printf '%s\n' "$rules" | awk -v p="$priority:" '$1 == p')"
 	[ -z "$actual" ] || [ "$actual" = "$identity" ] || die "foreign rule priority $priority"
 done
-legacy_rule="$(printf '%s\n' "$rules" | awk '$1 == "90:"')"
-remove_legacy_rule=
-if [ -n "$old_subnet" ] && [ "$legacy_rule" = "90: from $old_subnet lookup 100" ]; then
-	remove_legacy_rule=1
-fi
-legacy_routes=
 while IFS= read -r route; do
 	case "$route" in
 		'') continue ;;
 		*' proto 186 '|*' proto 186 '*|*' proto 186') continue ;;
 	esac
-	[ -n "$old_subnet" ] || die 'refusing foreign routes in table 100 (no proven legacy history)'
-	case "$route" in
-		"$old_subnet dev $old_device scope 253"|\
-		'default dev gt0 scope 253 metric 10'|\
-		'7 default metric 32767') legacy_routes=1 ;;
-		*) die "refusing foreign route in table 100: $route" ;;
-	esac
+	die "refusing foreign route in table 100: $route"
 done <<EOF
 $routes
 EOF
-if [ -n "$legacy_routes$remove_legacy_rule" ]; then
-	guard="$(nft -s list chain inet gofro_guard gofro_guard)" || die 'legacy adoption requires the forwarding guard'
-	guard="$(printf '%s\n' "$guard" | normalize)"
-	[ "$guard" = "table inet gofro_guard {
-chain gofro_guard {
-type filter hook forward priority filter; policy accept;
-iifname \"$old_device\" oifname != \"$old_device\" drop
-}
-}" ] || die 'legacy adoption requires an exact guard on the recorded previous LAN'
-fi
 [ "$action" != check ] || exit 0
 
 ensure_rule() {
@@ -108,26 +73,10 @@ ensure_rule() {
 	priority=$1; shift
 	ip rule add pref "$priority" "$@"
 }
-if [ -n "$legacy_routes" ]; then
-	while IFS= read -r route; do
-		case "$route" in
-			"$old_subnet dev $old_device scope 253") ip route replace "$old_subnet" dev "$old_device" table 100 proto 186 ;;
-			'default dev gt0 scope 253 metric 10') ip route replace default dev gt0 table 100 metric 10 proto 186 ;;
-			'7 default metric 32767') ip route replace unreachable default table 100 metric 32767 proto 186 ;;
-		esac
-	done <<EOF
-$routes
-EOF
-fi
 ensure_rule 80 fwmark "$DIRECT_MARK/$MARK_MASK" lookup 254
 ensure_rule 81 fwmark "$VPN_MARK/$MARK_MASK" lookup 100
 # This permanent fail-closed default protects packets carrying stale VPN marks.
 ip route replace unreachable default table 100 metric 32767 proto 186
-# Remove only the exact former source catch-all. Do not disturb another pref 90 owner.
-[ -z "$remove_legacy_rule" ] || ip rule del pref 90 from "$old_subnet" lookup 100
-if [ -n "$old_subnet" ] && [ "$old_subnet" != "$lan_subnet" ]; then
-	ip route del "$old_subnet" dev "$old_device" table 100 proto 186 2>/dev/null || true
-fi
 case "$action" in
 	vpn) ip route replace "$lan_subnet" dev "$lan_device" table 100 proto 186 ;;
 	bypass)

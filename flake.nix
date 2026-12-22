@@ -1,5 +1,5 @@
 {
-  description = "Gofro Router — Rust OpenWrt agent/relay/server, Svelte panel and shell helpers";
+  description = "Gofro Router — Rust OpenWrt agent and Core, Svelte panel and shell helpers";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -89,7 +89,6 @@
           linuxTools = with pkgs; [
             iproute2
             nftables
-            wireguard-tools
             util-linux
             conntrack-tools
             dnsmasq

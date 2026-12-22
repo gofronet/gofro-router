@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# Exact committed v17 init + current helpers, in a cold disposable namespace.
+# Production init and helpers, in a cold disposable namespace.
 [ "$(uname -s)" = Linux ] && [ "$(id -u)" = 0 ] && [ -f /.dockerenv ] || exit 1
 ROOT="$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd)"
 ip -j address show | python3 -c 'import json,sys; assert all(x["ifname"]=="lo" or not x.get("addr_info") for x in json.load(sys.stdin)), "requires --network none"'
@@ -56,19 +56,13 @@ with tempfile.TemporaryDirectory(dir="/root") as tmp:
                GOFRO_HELPERS=str(root / "helpers"), GOFRO_MODE_LOCK=str(root / "mode.lock"),
                PATH=f"{root / 'bin'}:{os.environ['PATH']}")
     env.pop("GOFRO_APPLY_LOCK_FD", None)
-    # Read the immutable historical artifact, never a hand-recreated old init.
-    old = run("git", "-c", f"safe.directory={repo}", "-C", str(repo), "show",
-              "5132a7a:deploy/openwrt/root/etc/init.d/gofro-agent")
-    assert "GOFRO_APPLY_LOCK_FD" not in old
-    legacy = root / "v17-init"
-    legacy.write_text(old)
     agent = script("agent", f'''#!/bin/sh
 set -eu
-. "{legacy}"
+. "{source / 'etc/init.d/gofro-agent'}"
 [ -z "${{GOFRO_APPLY_LOCK_FD:-}}" ] || exit 1
 service_running() {{ return 1; }}
 config_load() {{ :; }}
-config_get() {{ interface=gt0; }}
+config_get() {{ case "$1" in interface) interface=gt0 ;; memory_profile) memory_profile=auto ;; *) exit 2 ;; esac; }}
 procd_open_instance() {{ :; }}
 procd_set_param() {{ :; }}
 procd_append_param() {{ :; }}
@@ -86,7 +80,7 @@ esac
         run("sh", str(agent), action, env=env)
     chain = run("nft", "-s", "list", "chain", "inet", "gofro_guard", "gofro_guard")
     assert 'iifname "br-lan" oifname != "br-lan" drop' in chain and "ether" not in chain
-    print("PASS exact 5132a7a v17 start/stop + new guard: no env contract, no deadlock, parent fence held until release", flush=True)
+    print("PASS agent start/stop: no deadlock, parent holds the lock until release", flush=True)
 
     # Wrong descriptors are refused; same-inode unlocked descriptors acquire
     # the lock, and never bypass a competing writer's separate description.
@@ -104,7 +98,7 @@ esac
     record(state / "controller.json", '{"device_exclusions":[]}\n')
     print("PASS wrong FD8 refused; unlocked same inode fenced; competing writer cannot be bypassed", flush=True)
 
-    # Real START=08 recovery entrypoint, real old stop hook, current guard and
+    # Real START=08 recovery entrypoint, stop hook, current guard and
     # transaction restore. Only procd/ubus/reload boundaries are fixtures.
     (root / "config/dhcp").write_text("config dnsmasq\nconfig hostrecord 'operator'\n option name 'operator.test'\n option ip '192.0.2.9'\n")
     for package in ("network", "firewall"):
@@ -121,15 +115,14 @@ exec dnsmasq --no-resolv --no-hosts --bind-interfaces --listen-address=127.0.0.1
     transaction = script("transaction", (source / "usr/libexec/gofro/transaction").read_text().replace("/etc/init.d/dnsmasq", str(reload)))
     backup = state / "backup"
     run("sh", str(transaction), "snapshot", str(backup), env=env)
-    previous = root / "app/releases/0.5.17"
-    candidate = root / "app/releases/0.5.18"
+    previous = root / "app/releases/0.6.0"
+    candidate = root / "app/releases/0.6.1"
     previous.mkdir(parents=True)
     candidate.mkdir()
     (root / "app/current").symlink_to(candidate)
     record(state / "update-previous", f"{previous}\n{backup}\n")
-    relay = script("relay", '#!/bin/sh\ncase "$1" in stop|enable) exit 0;; *) exit 1;; esac\n')
     recovery = script("recover", (source / "etc/init.d/gofro-recover").read_text()
-                      .replace("/etc/init.d/gofro-agent", str(agent)).replace("/etc/init.d/gofro-relay", str(relay)))
+                      .replace("/etc/init.d/gofro-agent", str(agent)))
     # No br-lan yet: marked DNS still goes, address-based legacy DNS stays.
     assert json.loads(run("ip", "-j", "link", "show"))[0]["ifname"] == "lo"
     for port, mark, sport in ((53, "0x40000000", 31001), (443, "0x40000000", 31002), (53, "0", 31003)):
@@ -139,7 +132,7 @@ exec dnsmasq --no-resolv --no-hosts --bind-interfaces --listen-address=127.0.0.1
     run("sh", "-ec", '. "$1"; [ "$START" = 08 ]; boot', "sh", str(recovery), env=env | {"APP_ROOT": str(root / "app")})
     assert (root / "app/current").resolve() == previous
     assert (state / "update-restored").read_text().strip() == str(previous)
-    assert (state / "version").read_text().strip() == "0.5.17"
+    assert (state / "version").read_text().strip() == "0.6.0"
     assert "disable" not in (root / "service-log").read_text()
     assert run("nft", "-s", "list", "chain", "inet", "gofro_guard", "gofro_guard") == chain
     for sport, present in ((31001, False), (31002, True), (31003, True)):

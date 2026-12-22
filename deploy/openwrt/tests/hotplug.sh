@@ -36,7 +36,7 @@ cat > "$TMP/jsonfilter" <<'EOF'
 case "$*" in *'@.device'*) echo br-home ;; *'@.subnet'*) echo 192.168.44.0/24 ;; esac
 EOF
 chmod +x "$TMP/network" "$TMP/jsonfilter"
-export GOFRO_NETWORK_COMMAND="$TMP/network" GOFRO_MODE_COMMAND="$ROOT/deploy/openwrt/root/usr/libexec/gofro/mode" GOFRO_ROUTING_LEGACY="$TMP/no-history" GOFRO_MODE_LOCK="$TMP/lock"
+export GOFRO_NETWORK_COMMAND="$TMP/network" GOFRO_MODE_COMMAND="$ROOT/deploy/openwrt/root/usr/libexec/gofro/mode" GOFRO_MODE_LOCK="$TMP/lock"
 ACTION=ifupdate INTERFACE=lan DEVICE=br-home GOFRO_AGENT_INIT="$TMP/init.d/gofro-agent" PATH="$TMP:$PATH" sh "$ROOT/deploy/openwrt/root/etc/hotplug.d/iface/90-gofro-route"
 grep -Fxq restart "$TMP/log"
 ACTION=ifup INTERFACE=gt0 DEVICE=gt0 PATH="$TMP:$PATH" sh "$ROOT/deploy/openwrt/root/etc/hotplug.d/iface/90-gofro-route"

@@ -71,18 +71,12 @@ impl Fixture {
 
     pub(super) fn server(&self) -> crate::model::ServerProfile {
         crate::model::ServerProfile {
-            name: "VPS".into(),
-            emoji: String::new(),
-            endpoint: "1.1.1.1:8443".into(),
-            public_key: format!("{}=", "A".repeat(43)),
-            client_tunnel_address: Some("10.202.0.2/32".into()),
-            client_private_key: Some(format!("{}=", "B".repeat(43))),
-            core: None,
             management: Some(ManagedServer {
                 host: "1.1.1.1".into(),
                 port: 22,
                 host_key: KEY.into(),
             }),
+            ..crate::config::test_server('V')
         }
     }
 }
@@ -110,8 +104,15 @@ pub(super) fn fake_ssh_dir() -> PathBuf {
 
 #[test]
 fn parses_exact_version() {
-    assert_eq!(parse_version("gofro-server 0.5.11\n").unwrap(), "0.5.11");
-    assert!(parse_version("0.5.11").is_err());
+    assert_eq!(parse_version("gofro-core 0.6.0\n").unwrap(), "0.6.0");
+    for output in [
+        "0.6.0",
+        "other 0.6.0",
+        "gofro-core 0.6",
+        "gofro-core 0.6.0.1",
+    ] {
+        assert!(parse_version(output).is_err());
+    }
 }
 
 #[test]
@@ -170,10 +171,19 @@ exit 0
                 "update" => update(&fixture.state, &public_key).map(|_| ()),
                 "restart" => restart(&fixture.state, &public_key).map(|_| ()),
                 "create" => create_friend(&fixture.state, &public_key, "Friend").map(|_| ()),
-                "rename" => {
-                    rename_friend(&fixture.state, &public_key, &public_key, "Friend").map(|_| ())
-                }
-                "revoke" => revoke_friend(&fixture.state, &public_key, &public_key).map(|_| ()),
+                "rename" => rename_friend(
+                    &fixture.state,
+                    &public_key,
+                    "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+                    "Friend",
+                )
+                .map(|_| ()),
+                "revoke" => revoke_friend(
+                    &fixture.state,
+                    &public_key,
+                    "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+                )
+                .map(|_| ()),
                 _ => unreachable!(),
             };
             let error = result.unwrap_err();
@@ -186,12 +196,18 @@ exit 0
             let calls: Vec<_> = calls.lines().collect();
             assert_eq!(
                 calls.len(),
-                if rejected { 1 } else { 2 },
+                if rejected {
+                    1
+                } else if operation == "restart" {
+                    3
+                } else {
+                    2
+                },
                 "{operation}: {calls:?}"
             );
             if !rejected {
                 assert_eq!(
-                    calls[1],
+                    *calls.last().unwrap(),
                     if operation == "update" {
                         "version"
                     } else {
@@ -209,7 +225,7 @@ fn validates_typed_managed_status_and_upgrade_guidance() {
     let status = ManagedServerStatus {
         version: "0.5.14".into(),
         warp: None,
-        peers: vec![wireguard_status::managed::FriendPeer {
+        peers: vec![types::FriendPeer {
             public_key: key.into(),
             name: "Friend".into(),
             revoked: false,
@@ -229,23 +245,15 @@ fn validates_typed_managed_status_and_upgrade_guidance() {
 
 #[test]
 fn unmanaged_servers_are_rejected_before_ssh() {
-    let key = "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=";
+    let server = crate::config::test_server('U');
+    let key = server.public_key.clone();
     let config = ControllerConfig {
         auto_update_enabled: false,
         device_exclusions: vec![],
         vpn_enabled: false,
         active_server_key: None,
-        servers: vec![crate::model::ServerProfile {
-            name: "Unmanaged".into(),
-            emoji: String::new(),
-            endpoint: "vpn.example.com:8443".into(),
-            public_key: key.into(),
-            client_tunnel_address: None,
-            client_private_key: None,
-            core: None,
-            management: None,
-        }],
+        servers: vec![server],
         routing: crate::model::RoutingConfig::default(),
     };
-    assert!(managed_server_config(&config, key).is_err());
+    assert!(managed_server_config(&config, &key).is_err());
 }

@@ -11,7 +11,6 @@ axum.workspace = true
 axum-server.workspace = true
 clap.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-gofro-relay.workspace = true
 gofro-core.workspace = true
 gofro-kdf.workspace = true
 hickory-proto.workspace = true
@@ -26,7 +25,6 @@ openssl.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-wireguard-status.workspace = true
 
 [dev-dependencies]
 prost.workspace = true

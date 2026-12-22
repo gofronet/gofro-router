@@ -10,10 +10,11 @@ sed '/^case ${1:-} in/,$d' "$ROOT/deploy/server/gofro-warp" > "$TMP/functions"
 source "$TMP/functions"
 STATE=$TMP/state
 mkdir -m 700 "$STATE"
-printf 'WG_INTERFACE=gt0\nWAN_INTERFACE=eth0\n' > "$STATE/network"
-chmod 600 "$STATE/network"
+echo masque-v1 > "$STATE/layout"
+chmod 600 "$STATE/layout"
 ip link add gt0 type dummy
 ip link set gt0 up
+ip route add 10.202.1.0/24 dev gt0 proto 186
 ip link add eth0 type dummy
 ip address add 203.0.113.1/24 dev eth0
 ip link set eth0 up
@@ -26,7 +27,7 @@ ip netns exec gofro-warp nft list table inet gofro_warp | grep -F 'policy drop' 
 if (network_up >/dev/null 2>&1); then exit 1; fi
 ip link show dev gofro-warp0 >/dev/null
 
-# ExecStopPost can run after preflight failure. It must not replace foreign state.
+# A failed stop must not replace foreign state.
 ip rule delete pref 10900
 ip rule add pref 10900 lookup 10901
 before=$(ip -4 -N -o route show table 10900)

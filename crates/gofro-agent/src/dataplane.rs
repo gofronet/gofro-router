@@ -37,7 +37,6 @@ const FAKE_TARGET_SETS: [(RouteTarget, &str); 4] = [
 pub(crate) struct VpnEgress {
     pub(crate) enabled: bool,
     pub(crate) warp_source: Option<Ipv4Addr>,
-    core: bool,
 }
 
 impl VpnEgress {
@@ -46,20 +45,12 @@ impl VpnEgress {
             .servers
             .iter()
             .find(|server| Some(&server.public_key) == config.active_server_key.as_ref());
-        let warp_source = selected
-            .filter(|server| {
-                server
-                    .core
-                    .as_ref()
-                    .map_or_else(|| server.management.is_some(), |c| c.warp)
-            })
-            .and_then(|server| server.client_tunnel_address.as_deref())
-            .and_then(|address| address.parse::<ipnet::Ipv4Net>().ok())
-            .and_then(|network| wireguard_status::warp::source_address(network.addr()));
+        let warp_source = selected.filter(|s| s.core.warp).and_then(|s| {
+            crate::managed::types::source_address(Ipv4Addr::new(10, 202, 0, s.core.id))
+        });
         Self {
             enabled: config.vpn_enabled,
             warp_source,
-            core: selected.is_some_and(|s| s.core.is_some()),
         }
     }
 
@@ -359,7 +350,6 @@ fn render(
         VpnEgress {
             enabled: vpn_enabled,
             warp_source: None,
-            core: false,
         },
         policy,
         mappings,
@@ -588,11 +578,7 @@ fn render_with_exclusions(
     if egress.enabled {
         // fw4's ingress rt-mtu clamp follows the LAN route rather than the
         // tunnel. Bambu and other clients must not send oversized TCP segments.
-        let mss = if egress.core {
-            gofro_core::MAX_MTU - 40
-        } else {
-            gofro_relay::TCP_MSS
-        };
+        let mss = gofro_core::MAX_MTU - 40;
         writeln!(
             script,
             "add chain inet {TABLE} gofro_mss {{ type filter hook forward priority -149; policy accept; }}"
@@ -604,8 +590,8 @@ fn render_with_exclusions(
             );
             // Only WARP goes through a second, smaller tunnel on the VPS.
             // The conntrack mark survives DNAT and is shared by SYN and SYN-ACK.
-            if egress.core && egress.warp_source.is_some() {
-                let cap = gofro_relay::TCP_MSS;
+            if egress.warp_source.is_some() {
+                let cap = 1280 - 40;
                 writeln!(
                     script,
                     "{syn} ct mark & {GOFRO_MARK_MASK} == {WARP_MARK} tcp option maxseg size > {cap} tcp option maxseg size set {cap}"
@@ -635,7 +621,7 @@ fn render_with_exclusions(
     // This SNAT runs before fw4 masquerading. Never reuse an established
     // non-WARP NAT binding when a rule changes to WARP (or the reverse).
     writeln!(script, "add chain inet {TABLE} gofro_warp_guard {{ type filter hook forward priority -150; policy accept; }}").unwrap();
-    writeln!(script, "add rule inet {TABLE} gofro_warp_guard iifname \"{}\" ct direction original ct reply ip daddr {} meta mark & {GOFRO_MARK_MASK} != {WARP_MARK} drop", lan.device, wireguard_status::warp::SOURCE_SUBNET).unwrap();
+    writeln!(script, "add rule inet {TABLE} gofro_warp_guard iifname \"{}\" ct direction original ct reply ip daddr {} meta mark & {GOFRO_MARK_MASK} != {WARP_MARK} drop", lan.device, crate::managed::types::SOURCE_SUBNET).unwrap();
     if let Some(source) = egress.warp_source.filter(|_| egress.enabled) {
         writeln!(script, "add rule inet {TABLE} gofro_warp_guard iifname \"{}\" meta mark & {GOFRO_MARK_MASK} == {WARP_MARK} oifname != \"gt0\" drop", lan.device).unwrap();
         writeln!(script, "add rule inet {TABLE} gofro_warp_guard iifname \"{}\" meta mark & {GOFRO_MARK_MASK} == {WARP_MARK} ct status confirmed ct reply ip daddr != {source} drop", lan.device).unwrap();
@@ -659,7 +645,7 @@ fn append_dns_egress_guard(script: &mut String, warp_source: Option<Ipv4Addr>) {
         writeln!(script, "add rule inet {TABLE} gofro_dns_egress {dns} meta mark & {GOFRO_MARK_MASK} == {mark} ct mark set (ct mark & {KEEP_FOREIGN_MARKS}) | {mark}").unwrap();
         writeln!(script, "add rule inet {TABLE} gofro_dns_egress {dns} meta mark & {GOFRO_MARK_MASK} == {mark} oifname != \"gt0\" drop").unwrap();
     }
-    writeln!(script, "add rule inet {TABLE} gofro_dns_egress {dns} ct reply ip daddr {} meta mark & {GOFRO_MARK_MASK} != {WARP_MARK} drop", wireguard_status::warp::SOURCE_SUBNET).unwrap();
+    writeln!(script, "add rule inet {TABLE} gofro_dns_egress {dns} ct reply ip daddr {} meta mark & {GOFRO_MARK_MASK} != {WARP_MARK} drop", crate::managed::types::SOURCE_SUBNET).unwrap();
     if let Some(source) = warp_source {
         writeln!(script, "add rule inet {TABLE} gofro_dns_egress {dns} meta mark & {GOFRO_MARK_MASK} == {WARP_MARK} ct status confirmed ct reply ip daddr != {source} drop").unwrap();
     } else {

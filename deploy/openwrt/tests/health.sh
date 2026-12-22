@@ -63,7 +63,8 @@ TEST_DEGRADED=false
 TEST_VPN=false
 TEST_TUNNEL=false
 TEST_HANDSHAKE_AGE=
-TEST_MTU=1379
+TEST_MTU=1500
+TEST_CORE=true
 TEST_CONFIGURED_MTU=1379
 status_healthy
 
@@ -121,17 +122,6 @@ status=$?
 set -e
 [ "$status" -ne 0 ]
 
-# Native MTU is the source of truth, including deliberately reduced uplinks.
-TEST_CONFIGURED_MTU=1360
-status_healthy
-TEST_MTU=1379
-if status_healthy; then exit 1; fi
-TEST_CONFIGURED_MTU=1379
-status_healthy
-
-# Core keeps the legacy MTU in UCI for rollback. Validate the TUN independently.
-TEST_CORE=true
-if status_healthy; then exit 1; fi
 TEST_MTU=1500
 status_healthy
 TEST_HANDSHAKE_AGE=

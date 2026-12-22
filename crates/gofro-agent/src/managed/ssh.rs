@@ -10,11 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::types::FRIEND_NAME_INPUT_LIMIT;
 use anyhow::{Context, Result, anyhow, bail};
-use wireguard_status::managed::FRIEND_NAME_INPUT_LIMIT;
 
 use super::{
-    Probe, UPGRADE_REQUIRED,
+    Probe,
     pins::{management_directory, parse_host_key},
     temporary_path,
 };
@@ -293,20 +293,12 @@ fn bootstrap_result(status: ExitStatus, stderr: &str) -> Result<()> {
     if status.success() {
         return Ok(());
     }
-    if status.code() == Some(40) {
-        bail!(UPGRADE_REQUIRED);
-    }
     if status.code() == Some(42) {
         bail!("На VPS уже настроен другой транспорт или адрес. Существующая установка сохранена.");
     }
     if status.code() == Some(43) {
         bail!(
             "Не удалось запустить Gofro Core. Проверьте подписанный релиз, TUN и доступность TCP-порта 443 на VPS."
-        );
-    }
-    if status.code() == Some(41) {
-        bail!(
-            "Gofro is installed but the VPS is not ready: check its saved WireGuard configuration and VPN services. Existing peers were retained; no reinstall was attempted for a compatible server."
         );
     }
     // Classify diagnostics, but never expose raw SSH/installer output or credentials.
@@ -563,15 +555,9 @@ pub(super) fn ssh_command_error(status: ExitStatus, stderr: &str, remote: &str) 
     } else if status.code() == Some(126)
         || (remote == "capabilities" && matches!(status.code(), Some(1 | 2 | 127)))
     {
-        "Этот VPS использует устаревшую версию Gofro. VPS upgrade required: install a compatible signed release with owner protocol 2."
-    } else if stderr.contains("metadata") || stderr.contains("legacy router owner") {
-        "VPS ownership/friend metadata is missing, unsafe, or ambiguous. Existing access was retained; repair metadata through a trusted server console."
-    } else if stderr.contains("unsafe server lock") || stderr.contains("server lock changed") {
-        "VPS management lock is unsafe. Repair its ownership and permissions through a trusted console."
-    } else if stderr.contains("no tunnel IP addresses") {
-        "VPS has no free tunnel addresses. Re-add creates a new router access and retains old access; remove obsolete access through a trusted console."
-    } else if stderr.contains("already assigned to another peer") {
-        "VPS tunnel address or legacy LAN subnet belongs to another peer. Upgrade to owner protocol 2; existing access was not replaced."
+        "Этот VPS использует устаревшую версию Gofro. Установите совместимую версию Gofro Core."
+    } else if stderr.contains("metadata") {
+        "VPS ownership metadata is missing or invalid. Check the managed Core installation."
     } else if stderr.contains("existing unmanaged WARP") {
         "На VPS уже есть сторонняя установка WARP. Gofro не стал её перезаписывать; требуется согласованная ручная миграция."
     } else if stderr.contains("custom changes")
@@ -583,9 +569,7 @@ pub(super) fn ssh_command_error(status: ExitStatus, stderr: &str, remote: &str) 
     } else if matches!(remote, "enable-warp" | "disable-warp") {
         "Не удалось завершить настройку WARP. Изменение могло примениться частично: проверьте состояние сервера перед повтором. Обычный VPN не переключался на WARP."
     } else if stderr.contains("Cannot find device") || stderr.contains("No such device") {
-        "VPS WireGuard interface is unavailable. Check the VPN services on the server."
-    } else if stderr.contains("wg-quick") {
-        "VPS could not persist or restart its WireGuard configuration. Check server storage and VPN services; the remote outcome may be partial."
+        "VPS tunnel interface is unavailable. Check gofro-core.service."
     } else if status.code() == Some(124) {
         "VPS command timed out. Its outcome is unknown; inspect the server before retrying."
     } else if status.code() == Some(255) {
@@ -605,7 +589,6 @@ pub(super) fn ssh_command_error(status: ExitStatus, stderr: &str, remote: &str) 
                     | "managed-status"
                     | "restart-vpn"
                     | "create-router-profile"
-                    | "remove-router-peer"
                     | "create-profile"
                     | "create-friend"
                     | "rename-friend"
@@ -682,7 +665,7 @@ mod tests {
             let error = ssh_command_error(
                 ExitStatus::from_raw(255 << 8),
                 diagnostic,
-                "create-router-profile 1.1.1.1:8443",
+                "create-router-profile",
             )
             .to_string();
             assert!(!error.contains("secret"));
@@ -749,7 +732,7 @@ mod tests {
             "2606:4700:4700::1111".into(),
             22,
             "password".into(),
-            None,
+            "vpn.test".into(),
             &mut |stage| stages.push(stage),
         )
         .unwrap_err();
@@ -775,21 +758,18 @@ mod tests {
         ] {
             let mut invalid = server.clone();
             invalid.endpoint = endpoint.into();
+            let mut profile =
+                serde_json::to_value(gofro_core::Profile::Client(server.core.clone())).unwrap();
+            profile["endpoint"] = endpoint.into();
             assert!(
-                crate::controller::import_server(&fixture.state, "Imported".into(), format!(
-                    "[Interface]\nPrivateKey = {}\nAddress = 10.202.0.2/32\nMTU = 1280\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\nEndpoint = {endpoint}\nPersistentKeepalive = 10\n",
-                    server.client_private_key.as_deref().unwrap(), server.public_key,
-                ))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("IPv4")
+                crate::controller::import_server(
+                    &fixture.state,
+                    "Imported".into(),
+                    profile.to_string()
+                )
+                .is_err()
             );
-            assert!(
-                crate::controller::add_server(&fixture.state, invalid)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("IPv4")
-            );
+            assert!(crate::controller::add_server(&fixture.state, invalid).is_err());
             let update = crate::model::ServerUpdate {
                 previous_public_key: server.public_key.clone(),
                 name: "Edited".into(),
@@ -797,12 +777,7 @@ mod tests {
                 public_key: server.public_key.clone(),
                 emoji: None,
             };
-            assert!(
-                crate::controller::update_server(&fixture.state, update)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("IPv4")
-            );
+            assert!(crate::controller::update_server(&fixture.state, update).is_err());
             assert_eq!(fs::read(&fixture.state.config_path).unwrap(), before);
             assert_eq!(
                 serde_json::to_value(&*fixture.state.config.lock().unwrap()).unwrap(),

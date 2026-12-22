@@ -585,7 +585,6 @@ dependencies = [
   "futures-util",
   "gofro-core",
   "gofro-kdf",
-  "gofro-relay",
   "hickory-proto",
   "idna",
   "ipnet",
@@ -601,7 +600,6 @@ dependencies = [
   "tower",
   "tracing",
   "tracing-subscriber",
-  "wireguard-status",
 ]
 
 [[package]]
@@ -628,24 +626,6 @@ dependencies = [
 name         = "gofro-kdf"
 version      = "0.6.0"
 dependencies = ["openssl", "zeroize"]
-
-[[package]]
-name         = "gofro-relay"
-version      = "0.6.0"
-dependencies = ["anyhow", "clap", "socket2"]
-
-[[package]]
-name = "gofro-server"
-version = "0.6.0"
-dependencies = [
-  "anyhow",
-  "clap",
-  "gofro-relay",
-  "ipnet",
-  "serde",
-  "serde_json",
-  "wireguard-status",
-]
 
 [[package]]
 name = "h2"
@@ -1956,11 +1936,6 @@ version      = "0.56.0"
 source       = "registry+https://github.com/rust-lang/crates.io-index"
 checksum     = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = ["cfg-if", "windows-sys 0.61.2"]
-
-[[package]]
-name         = "wireguard-status"
-version      = "0.6.0"
-dependencies = ["anyhow", "serde"]
 
 [[package]]
 name     = "wit-bindgen"

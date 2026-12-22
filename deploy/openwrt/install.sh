@@ -41,12 +41,12 @@ platform_for() {
 
 enough_memory() {
 	case "$1" in ''|*[!0-9]*) return 1 ;; esac
-	[ "$1" -ge 49152 ]
+	[ "$1" -ge 81920 ]
 }
 
 ensure_packages() {
 	# Routine updates already have these dependencies. Avoid loading repository
-	# indexes and the solver beside the running agent on a 64 MiB router.
+	# indexes and the solver beside the running agent on a small router.
 	apk info --from installed -e "$@" >/dev/null 2>&1 && return 0
 	apk update
 	apk add "$@"
@@ -103,14 +103,12 @@ link_runtime() {
 	for path in \
 		usr/bin/gofro-agent \
 		usr/bin/gofro-core \
-		usr/bin/gofro-relay \
 		usr/libexec/gofro/mode \
 		usr/libexec/gofro/network \
 		usr/libexec/gofro/dns-flows \
 		usr/libexec/gofro/guard \
 		usr/libexec/gofro/onboarding \
 		usr/libexec/gofro/service \
-		usr/libexec/gofro/tunnel \
 		usr/libexec/gofro/transaction \
 		usr/libexec/gofro/update \
 		usr/libexec/gofro/wifi \
@@ -124,17 +122,15 @@ link_runtime() {
 		etc/init.d/gofro-onboarding \
 		etc/init.d/gofro-agent \
 		etc/init.d/gofro-core \
-		etc/init.d/gofro-relay \
 		etc/init.d/gofro-updater \
 		etc/init.d/gofro-finalize \
 		etc/hotplug.d/iface/90-gofro-route
 	do
-		if [ "$core_only" = 1 ] && [ "${path##*/}" = gofro-relay ]; then continue; fi
 		destination=/$path
 		mkdir -p "/$(dirname "$path")"
 		target=$CURRENT/$path
 		case "$path" in usr/libexec/gofro/guard|usr/libexec/gofro/dns-flows|etc/init.d/gofro-guard)
-			# Publish guard dependencies first; all survive rollback to v15.
+			# Pin guard dependencies so they survive a rollback.
 			target=$release/$path
 			if [ -L "$destination" ]; then
 				existing="$(readlink "$destination")"
@@ -183,70 +179,13 @@ read_pending() {
 	{ IFS= read -r pending; IFS= read -r pending_backup; } < "$PENDING" || return 1
 }
 
-migrate_legacy_dns() {
-	[ "${GOFRO_LEGACY_DNS:-0}" = 1 ] || return 0
-	uci -q del_list dhcp.@dnsmasq[0].server='127.0.0.1#5353' || return 1
-	for alias in /gofrowifi.net/10.203.1.1 /wifi.gofro.net/10.203.1.1; do
-		case " $(uci -q get dhcp.@dnsmasq[0].address || true) " in
-			*" $alias "*) uci -q del_list "dhcp.@dnsmasq[0].address=$alias" || return 1 ;;
-		esac
-	done
-	uci -q delete dhcp.@dnsmasq[0].noresolv || return 1
-	uci -q delete dhcp.@dnsmasq[0].localuse || return 1
-	uci commit dhcp || return 1
-	/etc/init.d/dnsmasq restart
-}
-
-preflight_legacy_dns() {
-	[ "$(uci -q get gofro.main.interface || echo gt0)" = gt0 ] || die 'Gofro only owns the gt0 interface'
-	server="$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || true)"
-	case "$server" in *127.0.0.1#5353*) ;; *) GOFRO_LEGACY_DNS=0; return 0 ;; esac
-	[ "$server" = '127.0.0.1#5353' ] || die 'legacy DNS is ambiguous; repair it in OpenWrt before updating'
-	# Only the complete v15 tuple is attributable to Gofro; custom DNS is operator-owned.
-	[ "$(uci -q get dhcp.@dnsmasq[0].noresolv 2>/dev/null || true)" = 1 ] || die 'legacy DNS is ambiguous; repair it in OpenWrt before updating'
-	[ "$(uci -q get dhcp.@dnsmasq[0].localuse 2>/dev/null || true)" = 0 ] || die 'legacy DNS is ambiguous; repair it in OpenWrt before updating'
-	GOFRO_LEGACY_DNS=1
-}
-
-preflight_routing_history() {
-	unset GOFRO_LEGACY_DEVICE GOFRO_LEGACY_SUBNET
-	if [ "$previous" != "$RELEASES/0.5.15" ]; then
-		[ ! -e /etc/gofro/routing-legacy.json ] || die 'legacy routing history has no proven v0.5.15 installation'
-		return 0
-	fi
-	[ "$(cat /etc/gofro/version)" = 0.5.15 ] || die 'legacy installed version is not proven'
-	for path in usr/bin/gofro-agent usr/bin/gofro-relay usr/libexec/gofro/mode; do
-		[ "$(readlink "/$path")" = "$CURRENT/$path" ] || die 'legacy runtime ownership is not proven'
-	done
-	[ "$(binary_version "$previous/usr/bin/gofro-agent")" = 0.5.15 ] || die 'legacy agent version is not proven'
-	[ "$(binary_version "$previous/usr/bin/gofro-relay")" = 0.5.15 ] || die 'legacy relay version is not proven'
-	# Exact shipped v0.5.15 mode helper: its two UCI options are the old route context.
-	digest="$(sha256sum "$previous/usr/libexec/gofro/mode")" || die 'cannot verify legacy routing helper'
-	[ "${digest%% *}" = be3b5a3ab0d36ac77dabe531a4cc62090b5b7de30d53fa3d883681d88f629125 ] || die 'legacy routing helper is not the shipped v0.5.15 helper'
-	changes="$(uci changes gofro)" || die 'cannot inspect pending Gofro UCI changes'
-	[ -z "$changes" ] || die 'commit or revert pending Gofro UCI changes before updating'
-	GOFRO_LEGACY_DEVICE="$(uci -q get gofro.main.lan_interface)" || die 'recorded legacy LAN device is missing'
-	GOFRO_LEGACY_SUBNET="$(uci -q get gofro.main.lan_subnet)" || die 'recorded legacy LAN subnet is missing'
-	case "$GOFRO_LEGACY_DEVICE" in ''|*[!A-Za-z0-9_.-]*|????????????????*) die 'recorded legacy LAN device is invalid' ;; esac
-	case "$GOFRO_LEGACY_SUBNET" in ''|*[!0-9./]*|*/*/*|/*|*/) die 'recorded legacy LAN subnet is invalid' ;; esac
-	printf '%s\n' "$GOFRO_LEGACY_SUBNET" | awk -F '[./]' '
-		NF != 5 { exit 1 }
-		{ for (i=1; i<=5; i++) if ($i !~ /^(0|[1-9][0-9]*)$/ || $i > (i==5 ? 32 : 255)) exit 1
-		  ip=$1*16777216+$2*65536+$3*256+$4; if (ip % (2^(32-$5))) exit 1 }' || die 'recorded legacy LAN subnet is invalid'
-	snapshot="$("$ROOTFS/usr/libexec/gofro/network")" || die 'cannot validate current LAN before migration'
-	[ "$(printf '%s' "$snapshot" | jsonfilter -e '@.device')" = "$GOFRO_LEGACY_DEVICE" ] || die 'LAN device change requires maintenance; automatic migration is unsupported'
-	export GOFRO_LEGACY_DEVICE GOFRO_LEGACY_SUBNET
-}
-
 rollback_update() {
 	[ -n "$BACKUP" ] || return 1
 	rm -f /etc/gofro/update-restored || return 1
 	/etc/init.d/gofro-agent stop || return 1
 	if [ -x /etc/init.d/gofro-core ]; then /etc/init.d/gofro-core stop || return 1; fi
-	[ "$core_only" = 1 ] || /etc/init.d/gofro-relay stop || return 1
 	transaction restore "$BACKUP" || return 1
 	/etc/init.d/firewall reload || return 1
-	[ "$(cat "$BACKUP/legacy-dns")" != 1 ] || /etc/init.d/dnsmasq restart || return 1
 	switch_current "$ROLLBACK" || return 1
 	VERSION=${ROLLBACK##*/}
 	write_version "$VERSION" || return 1
@@ -270,13 +209,6 @@ configure_vpn_zone() {
 	interface="$(uci -q get gofro.main.interface || echo gt0)"
 	[ "$interface" = gt0 ] || return 1
 	[ "$(uci -q get firewall.gofro_vpn.name)" = gofro_vpn ] || return 1
-	if [ "$core_only" = 0 ]; then
-		[ "$(uci -q get network.gt0.proto)" = wireguard ] || return 1
-		mtu="$("$ROOTFS/usr/bin/gofro-relay" mtu)" || return 1
-		case "$mtu" in ''|*[!0-9]*) return 1 ;; esac
-		uci set "network.$interface.mtu=$mtu" || return 1
-		uci commit network || return 1
-	fi
 	uci set firewall.gofro_vpn.mtu_fix='1' || return 1
 	uci set firewall.gofro_vpn.masq='1' || return 1
 	case "$(uci -q get firewall.gofro_vpn.device || :)" in
@@ -292,7 +224,6 @@ restart_services() {
 	/etc/init.d/gofro-guard enable || return 1
 	/etc/init.d/gofro-agent disable || return 1
 	/etc/init.d/gofro-agent enable || return 1
-	[ "$core_only" = 1 ] || /etc/init.d/gofro-relay restart || return 1
 	/etc/init.d/gofro-agent restart
 }
 
@@ -312,10 +243,8 @@ status_healthy() {
 	[ "$(jsonfilter -i "$STATUS_FILE" -e '@.version' 2>/dev/null)" = "$VERSION" ] || return 1
 	[ "$(jsonfilter -i "$STATUS_FILE" -e '@.dns_active' 2>/dev/null)" = true ] || return 1
 	[ "$(jsonfilter -i "$STATUS_FILE" -e '@.dataplane_active' 2>/dev/null)" = true ] || return 1
-	if [ "$VERSION" != 0.5.15 ]; then
-		[ "$(jsonfilter -i "$STATUS_FILE" -e '@.degraded' 2>/dev/null)" = false ] || return 1
-		[ ! -e /etc/gofro/routing-legacy.json ] || return 1
-	fi
+	[ "$(jsonfilter -i "$STATUS_FILE" -e '@.degraded' 2>/dev/null)" = false ] || return 1
+	[ ! -e /etc/gofro/routing-legacy.json ] || return 1
 	tables="$(nft list tables)" || return 1
 	if printf '%s\n' "$tables" | grep -Eq '^table inet gofro_guard[[:space:]]*$'; then
 		echo 'warning: runtime guard retained; forwarding may be blocked even after restoring the old release' >&2
@@ -326,13 +255,8 @@ status_healthy() {
 	[ "$vpn_enabled" = true ] || return 1
 	[ "$(jsonfilter -i "$STATUS_FILE" -e '@.tunnel_active' 2>/dev/null)" = true ] || return 1
 	interface="$(uci -q get gofro.main.interface || echo gt0)"
-	# UCI retains the old WireGuard MTU for switching back to a legacy profile.
-	if [ "$(jsonfilter -i "$STATUS_FILE" -e '@.core_active' 2>/dev/null)" = true ]; then
-		mtu=1500
-	else
-		mtu="$(uci -q get "network.$interface.mtu")" || return 1
-	fi
-	case "$mtu" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$(jsonfilter -i "$STATUS_FILE" -e '@.core_active' 2>/dev/null)" = true ] || return 1
+	mtu=1500
 	ip link show "$interface" | grep -q " mtu $mtu " || return 1
 	handshake_age="$(jsonfilter -i "$STATUS_FILE" -e '@.handshake_age_seconds' 2>/dev/null)"
 	case "$handshake_age" in ''|*[!0-9]*) return 1 ;; esac
@@ -343,8 +267,7 @@ healthy() {
 	count=0
 	while [ "$count" -lt 30 ]; do
 		if uclient-fetch -q -T 2 -O "$STATUS_FILE" 'http://127.0.0.1:8080/healthz' 2>/dev/null &&
-			status_healthy &&
-			{ [ "$core_only" = 1 ] || [ ! -s /etc/gofro/relay-endpoint ] || /etc/init.d/gofro-relay running; }; then
+			status_healthy; then
 			return 0
 		fi
 		count=$((count + 1))
@@ -380,16 +303,14 @@ prune_releases() {
 case "${DISTRIB_RELEASE:-}" in 25.12.*) ;; *) die 'OpenWrt 25.12 is required' ;; esac
 PLATFORM="$(platform_for "${DISTRIB_ARCH:-}")" || die "unsupported OpenWrt architecture: ${DISTRIB_ARCH:-unknown}"
 MEMORY_KIB="$(awk '$1 == "MemTotal:" { print $2; exit }' /proc/meminfo)" || die 'router memory is unavailable'
-enough_memory "$MEMORY_KIB" || die 'at least 48 MiB RAM must be visible to OpenWrt (64 MiB device)'
+enough_memory "$MEMORY_KIB" || die 'Gofro Core requires at least 80 MiB RAM visible to OpenWrt'
 
 country=
-core_only=0
 case "$#:${1:-}" in
 	1:--update) mode=update ;;
 	0:) mode=install ;;
 	1:[A-Z][A-Z]) mode=install; country=$1 ;;
-	1:--core-only) mode=install; core_only=1 ;;
-	*) die 'usage: install.sh [COUNTRY | --core-only] | install.sh --update' ;;
+	*) die 'usage: install.sh [COUNTRY] | install.sh --update' ;;
 esac
 if [ -e /etc/gofro/onboarding-state ]; then
 	onboarding_state="$(cat /etc/gofro/onboarding-state)"
@@ -403,7 +324,17 @@ if [ -e /etc/gofro/onboarding-state ]; then
 	esac
 fi
 [ "$mode" != install ] || [ ! -e /etc/gofro/version ] || [ -s /etc/gofro/install-pending ] || die 'Gofro is already installed; run gofro-update'
-
+# Never execute activation or recovery against a different installation layout.
+if [ -e /etc/gofro/layout ]; then
+	[ "$(cat /etc/gofro/layout)" = core-v1 ] || die 'unsupported Gofro installation layout'
+elif [ "$mode" = update ] || [ -L /usr/lib/gofro/current ] || [ -e /etc/gofro/version ] ||
+	[ -e /etc/gofro/openwrt-owned-v16 ] || [ -e /etc/gofro/controller.json ] || [ -e /etc/gofro/update-previous ]; then
+	die 'Gofro Core requires a fresh installation'
+fi
+if [ ! -s /etc/gofro/update-previous ]; then
+	if uci -q get network.gt0 >/dev/null; then die 'Core installation conflicts with network.gt0'; fi
+	if [ "$mode" = install ] && [ -e /sys/class/net/gt0 ]; then die 'gt0 already exists'; fi
+fi
 IFS= read -r VERSION < "$BUNDLE/VERSION" || die 'bundle has no VERSION'
 valid_version "$VERSION" || die 'bundle version is invalid'
 IFS= read -r TARGET < "$BUNDLE/TARGET" || die 'bundle has no TARGET'
@@ -435,27 +366,7 @@ done
 mkdir "$LOCK" 2>/dev/null || die 'another installation or update is running'
 LOCKED=1
 STATUS_FILE="$(mktemp /tmp/gofro-status.XXXXXX)"
-if [ -e /etc/gofro/core-only ]; then
-	[ "$(cat /etc/gofro/core-only)" = gt0 ] || die 'invalid Core installation marker'
-	core_only=1
-elif [ "$core_only" = 1 ]; then
-	if [ -L "$CURRENT" ] || [ -e /etc/gofro/openwrt-owned-v16 ] || [ -e /etc/gofro/version ]; then
-		die '--core-only requires a fresh installation'
-	fi
-fi
-if [ "$core_only" = 0 ]; then
-	[ "$(binary_version "$ROOTFS/usr/bin/gofro-relay")" = "$VERSION" ] || die 'gofro-relay version mismatch'
-	[ -f "$ROOTFS/etc/init.d/gofro-relay" ] || die 'bundle is missing etc/init.d/gofro-relay'
-elif [ "$mode" = install ] && [ "$MEMORY_KIB" -lt 81920 ]; then
-	die 'Gofro Core requires at least 80 MiB RAM visible to OpenWrt'
-elif [ ! -s "$PENDING" ]; then
-	if uci -q get network.gt0 >/dev/null || [ -e /etc/gofro/relay-endpoint ]; then
-		die 'Core-only installation conflicts with an existing gt0 network or relay endpoint'
-	fi
-	if [ "$mode" = install ] && [ -e /sys/class/net/gt0 ]; then die 'gt0 already exists'; fi
-fi
 sh "$ROOTFS/usr/libexec/gofro/transaction" panel-check || die 'panel DNS ownership validation failed'
-[ "$mode" != update ] || [ -s "$PENDING" ] || preflight_legacy_dns
 rm -rf "$RELEASES"/.[0-9]* "$APP_ROOT"/current.new.*
 
 previous=
@@ -468,17 +379,12 @@ fi
 
 release=$RELEASES/$VERSION
 pending=
-if [ ! -s "$PENDING" ]; then
-	# Read-only history/network preflight does not require stat.
-	[ "$mode" != update ] || preflight_routing_history
-	[ "$mode" != install ] || [ ! -e /etc/gofro/routing-legacy.json ] || die 'fresh installation cannot adopt legacy routing history'
-fi
+[ ! -e /etc/gofro/routing-legacy.json ] || die 'unexpected routing history; check the installation'
 # Install security-validation dependencies before activation OR pending recovery.
 # OpenWrt does not ship stat by default; guard/transaction/service require it.
 if [ "$mode" = install ]; then
 	set -- ca-bundle conntrack coreutils-stat dnsmasq firewall4 ip-full jq jsonfilter kmod-tun \
 		openssl-util openssh-client openssh-client-utils openssh-keygen sshpass uclient-fetch uhttpd
-	if [ "$core_only" = 0 ]; then set -- "$@" kmod-wireguard wireguard-tools; fi
 	ensure_packages "$@"
 else
 	[ -n "$previous" ] || die 'Gofro is not installed'
@@ -510,7 +416,6 @@ if [ "$previous" = "$release" ]; then
 		link_runtime
 		"$RECOVER_INIT" enable
 		/etc/init.d/gofro-onboarding enable
-		[ "$core_only" = 1 ] || /etc/init.d/gofro-relay enable
 		/etc/init.d/gofro-agent enable
 		/etc/init.d/gofro-updater enable
 		/etc/init.d/gofro-finalize enable
@@ -542,10 +447,9 @@ fi
 
 mkdir -p "$RELEASES" /etc/gofro
 chmod 700 /etc/gofro
-if [ "$core_only" = 1 ] && [ ! -e /etc/gofro/core-only ]; then
-	# Persist the choice before publishing a release without the legacy files.
-	printf 'gt0\n' > /etc/gofro/core-only.new
-	mv -f /etc/gofro/core-only.new /etc/gofro/core-only
+if [ "$mode" = install ] && [ ! -e /etc/gofro/layout ]; then
+	printf 'core-v1\n' > /etc/gofro/layout.new
+	mv -f /etc/gofro/layout.new /etc/gofro/layout
 	sync
 fi
 STAGING=$RELEASES/.$VERSION.$$
@@ -557,11 +461,6 @@ if [ "$CONSUME_ROOT" = 1 ]; then
 else
 	mkdir "$STAGING"
 	cp -R "$ROOTFS/." "$STAGING/"
-fi
-if [ "$core_only" = 1 ]; then
-	rm -f "$STAGING/usr/bin/gofro-relay" "$STAGING/etc/init.d/gofro-relay"
-else
-	chmod 755 "$STAGING/usr/bin/gofro-relay"
 fi
 chmod 755 "$STAGING/usr/bin/gofro-agent" "$STAGING/usr/bin/gofro-core" \
 	"$STAGING/usr/sbin/gofro-setup" "$STAGING/usr/sbin/gofro-update" \
@@ -584,7 +483,6 @@ if [ "$mode" = install ]; then
 	link_runtime
 	"$RECOVER_INIT" enable
 	/etc/init.d/gofro-onboarding enable
-	[ "$core_only" = 1 ] || /etc/init.d/gofro-relay enable
 	/etc/init.d/gofro-agent enable
 	/etc/init.d/gofro-updater enable
 	/etc/init.d/gofro-finalize enable
@@ -594,7 +492,7 @@ if [ "$mode" = install ]; then
 fi
 
 BACKUP=/etc/gofro/update-$VERSION
-GOFRO_INTERFACE="$(uci -q get gofro.main.interface || echo gt0)" GOFRO_LEGACY_DNS=${GOFRO_LEGACY_DNS:-0} \
+GOFRO_INTERFACE="$(uci -q get gofro.main.interface || echo gt0)" \
 	transaction snapshot "$BACKUP" || die 'cannot snapshot update state'
 ROLLBACK=$previous
 ln -sf "$release/etc/init.d/gofro-recover" "$RC_D/S08gofro-recover"
@@ -610,11 +508,8 @@ write_pending "$previous" "$BACKUP"
 link_runtime
 /etc/init.d/gofro-agent stop || die 'cannot stop Gofro agent; update activation aborted'
 if [ -x /etc/init.d/gofro-core ]; then /etc/init.d/gofro-core stop || die 'cannot stop Gofro Core'; fi
-[ "$core_only" = 1 ] || /etc/init.d/gofro-relay stop || die 'cannot stop Gofro relay; update activation aborted'
-# Pre-init must guard the attested OLD device; only full agent reconcile retires history.
-transaction attest "$BACKUP" || die 'cannot publish proven legacy routing history'
 switch_current "$release"
-if init_security && migrate_legacy_dns && transaction panel-apply && configure_vpn_zone && restart_services && healthy; then
+if init_security && transaction panel-apply && configure_vpn_zone && restart_services && healthy; then
 	write_version "$VERSION"
 	clear_pending
 	ROLLBACK=

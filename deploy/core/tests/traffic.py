@@ -171,7 +171,6 @@ def usage(pids):
 
 def measured(phase, fn, *args):
     # A single aggregate counter can hide bursts of lost ACKs during uploads.
-    # Kernel WireGuard has no Core PIDs; the same traffic test runs without them.
     pids = dict(zip(("router", "vps"), sys.argv[2:]))
     before = {role: tun_drops(pid) for role, pid in pids.items()}
     fn(*args)

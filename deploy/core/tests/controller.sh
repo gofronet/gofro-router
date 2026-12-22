@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Simulate netifd/procd only. Use Linux WireGuard, TUN, mTLS, nft and the Rust controller.
+# Exercise the Rust controller with TUN, mTLS, nftables and a procd fixture.
 set -euo pipefail
 if [[ ${1:-} != --inside ]]; then
     exec unshare -Urnmpf --mount-proc bash "$0" --inside "$(readlink /proc/self/ns/mnt)" "$(readlink /proc/self/ns/net)"
@@ -9,7 +9,6 @@ dir=$(cd "$(dirname "$0")/.." && pwd)
 helpers=$dir/../openwrt/root/usr/libexec/gofro
 mount -t tmpfs -o mode=755 tmpfs /opt
 cp "${AGENT_TEST:?set AGENT_TEST to the gofro-agent unit test executable}" /opt/agent-test
-cp "$(command -v wg)" /opt/wg
 # Ubuntu's /usr/bin/awk points through /etc/alternatives, hidden by the
 # disposable /etc mounted below. Keep the runner's actual awk for the helpers.
 cp -L "$(command -v awk)" /opt/awk
@@ -27,8 +26,8 @@ mount -t tmpfs -o mode=755 tmpfs /etc
 mount -t tmpfs -o mode=1777 tmpfs /tmp
 export PATH=/opt:/usr/bin:/usr/sbin:/bin:/sbin
 export GOFRO_MODE_LOCK=/opt/mode.lock
-mkdir -p /etc/gofro /etc/init.d /etc/wireguard /usr/libexec/gofro
-cp /opt/helpers/{mode,service,tunnel} /usr/libexec/gofro/
+mkdir -p /etc/gofro /etc/init.d /usr/libexec/gofro
+cp /opt/helpers/{mode,service} /usr/libexec/gofro/
 chmod 755 /usr/libexec/gofro/*
 install -m755 /opt/gofro-core /usr/bin/gofro-core
 ip link set lo up
@@ -46,17 +45,6 @@ case "$3" in
     network.gt0.mtu) echo 1360 ;;
     *) exit 1 ;;
 esac
-EOF
-cat > /opt/ifup <<'EOF'
-#!/bin/sh
-set -eu
-ip link add "$1" type wireguard
-ip addr add 10.202.0.2/32 dev "$1"
-ip link set "$1" up
-EOF
-cat > /opt/ifdown <<'EOF'
-#!/bin/sh
-if ip link show "$1" >/dev/null 2>&1; then ip link del "$1"; fi
 EOF
 cat > /etc/init.d/gofro-core <<'EOF'
 #!/bin/bash
@@ -109,17 +97,8 @@ case $1 in
     *) exit 1 ;;
 esac
 EOF
-cat > /etc/init.d/gofro-relay <<'EOF'
-#!/bin/sh
-case $1 in
-    restart|start) touch /opt/relay ;;
-    stop) rm -f /opt/relay ;;
-    status) [ -e /opt/relay ] ;;
-    *) exit 1 ;;
-esac
-EOF
 cp /bin/true /usr/libexec/gofro/dns-flows
-chmod +x /opt/{uci,ifup,ifdown} /etc/init.d/*
+chmod +x /opt/uci /etc/init.d/*
 # Inspect procd arguments in the same private /tmp as the lifecycle test.
 install -d -m700 /tmp/gofro-core
 install -m600 /opt/keys/client-2.json /tmp/gofro-core/client.json
@@ -130,7 +109,7 @@ for action in tunnel-down tunnel-up; do
     GOFRO_HOTPLUG=1 /usr/libexec/gofro/mode "$action" br-lan 192.168.8.0/24
 done
 [[ $(ip -4 rule show) == "$before" ]]
-echo 'PASS: stale WireGuard events ignored under the mode lock after Core took over'
+echo 'PASS: stale netifd events ignored under the mode lock'
 args() { env VERIFY_CMD=1 MEMORY=standard "$@" /etc/init.d/gofro-core start; }
 [[ $(args ALGORITHM=bbr CHANNELS=16) == *'--queues 2 --lanes 16 --queue 2048 --offload --rate-mbps 935 --tcp-cc bbr' ]]
 [[ $(args MEMORY=compact ALGORITHM=system) == *'--queues 1 --lanes 4 --queue 256 --offload --rate-mbps 935' ]]
@@ -140,20 +119,9 @@ done
 rm /tmp/gofro-core/client.json
 rmdir /tmp/gofro-core
 echo 'PASS: OpenWrt lane count, compact limit, pacing and congestion-control validation'
-cat > /opt/wg.conf <<EOF
-[Interface]
-Address = 10.202.0.4/32
-PrivateKey = $(wg genkey)
-MTU = 1360
-[Peer]
-PublicKey = $(wg genkey | wg pubkey)
-Endpoint = 192.0.2.1:8443
-AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 10
-EOF
 printf isolated >/opt/core-test
 gofro-core --server --interface gt9 --config /opt/keys/server.json &
 timeout 75 /opt/agent-test --ignored --exact controller::tests::core_transport_lifecycle --nocapture
 ip route show table 100 | grep 'unreachable default'
 if nft list table inet gofro_guard >/dev/null 2>&1; then exit 1; fi
-echo 'PASS: rollback after failed Core start and authentication, WireGuard → Core → WireGuard → Core → off'
+echo 'PASS: rollback after failed Core start and authentication, activation and shutdown'

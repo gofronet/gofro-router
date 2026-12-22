@@ -3,7 +3,6 @@
     import Server from "lucide-svelte/icons/server";
     import Upload from "lucide-svelte/icons/upload";
     import { getAppContext } from "../app-context";
-    import { supported } from "../domain/servers";
     import ServerDialogs, {
         type ServerDialogFlow,
     } from "../components/server-dialogs.svelte";
@@ -14,7 +13,7 @@
     const app = getAppContext();
     const onboarding = $derived(app.onboarding);
     const busy = $derived(app.busy);
-    const hasServer = $derived(app.hasStatus && app.status.servers.some(server => supported(app.status, server)));
+    const hasServer = $derived(app.hasStatus && app.status.servers.length > 0);
     let flow = $state<ServerDialogFlow>(null);
 
     async function finish() {
@@ -58,7 +57,7 @@
                             <Upload size={20} />
                             <span>
                                 <strong>Импортировать настройки</strong>
-                                <small>Gofro Core (.json){#if !app.status.core_only} или WireGuard (.conf){/if}</small>
+                                <small>Gofro Core (.json)</small>
                             </span>
                             <ChevronRight size={20} />
                         </button>

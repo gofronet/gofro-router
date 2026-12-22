@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
-import { serverSearch, serverState, supported } from "./servers";
+import { serverSearch, serverState } from "./servers";
 
 declare function test(name: string, run: () => void): void;
 
 const server = { name: "Дом", public_key: "example", endpoint: "vpn.example.org:443", managed: false };
-const router = { core_only: false, active_server_key: server.public_key, vpn_enabled: true };
+const router = { active_server_key: server.public_key, vpn_enabled: true };
 
-test("legacy profiles remain searchable on a Core-only router but cannot be selected", () => {
-  const coreOnly = { ...router, core_only: true };
-  assert.equal(supported(coreOnly, server), false);
-  assert.equal(supported(coreOnly, { ...server, core: true }), true);
-  assert.equal(serverState(coreOnly, server, false, false).key, "unsupported");
-  assert.match(serverSearch(server), /Дом vpn\.example\.org:443 WireGuard/);
+test("server search includes the TLS endpoint and protocol", () => {
+  assert.equal(serverSearch(server), "Дом vpn.example.org:443 Gofro Core");
 });
 
 test("server status distinguishes stale data, disabled VPN, loss of contact and other servers", () => {
