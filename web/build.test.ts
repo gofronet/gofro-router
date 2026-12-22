@@ -22,3 +22,11 @@ test('built UI has versioned references, matching hashes and gzip copies', () =>
     expect(source).not.toMatch(new RegExp(`${name.replace('.', '\\.')}["']`));
   }
 });
+
+test('panel fonts are embedded and their license travels with the router bundle', () => {
+  const css = read('app.css').toString();
+  expect(css).toContain('SIL OPEN FONT LICENSE');
+  expect(css).toContain('The Manrope Project Authors');
+  expect(css.match(/data:font\/woff2;base64,/g)).toHaveLength(2);
+  expect(css).not.toMatch(/url\(["']?https?:/);
+});

@@ -41,3 +41,10 @@ export function formatAgo(seconds: number | null | undefined) {
 export function shortKey(key: string) {
   return key.length > 24 ? `${key.slice(0, 12)}…${key.slice(-8)}` : key;
 }
+
+const plurals = new Intl.PluralRules("ru-RU");
+
+export function connectionCount(count: number) {
+  const category = plurals.select(count);
+  return `${count} ${category === "one" ? "соединение" : category === "few" ? "соединения" : "соединений"}`;
+}

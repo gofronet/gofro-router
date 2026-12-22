@@ -87,7 +87,7 @@ Check `https://<LAN-address>:8443` as the direct-IP fallback, especially after
 an initial reconcile failure when VIP rules may not yet be installed. Candidate
 qualification must not overwrite the v0.5.23 artifact or change published Latest.
 
-Qualify **Rules -> Devices -> Direct**, manual MAC entry and removal with VPN
+Qualify **Devices -> Direct** (`Устройства → Напрямую`), manual MAC entry and removal with VPN
 on/off, rules/all modes, VPN failure, restart and guard retention. Verify full
 MAC-based bypass of Gofro routing, blocking, FakeDNS and IPv6/forwarding guards,
 with ordinary OpenWrt DNS, IPv6 and firewall policy preserved. DHCP inventory is

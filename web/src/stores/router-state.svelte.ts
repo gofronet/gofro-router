@@ -64,7 +64,7 @@ export class RouterState {
   }
 
   get connected(): boolean {
-    if (this.statusUncertain) return false;
+    if (this.statusUncertain || this.pollError) return false;
     const status = this.currentStatus;
     return Boolean(status?.vpn_enabled && status.tunnel_active && status.peer?.handshake_age_seconds != null && status.peer.handshake_age_seconds <= 180);
   }
@@ -139,7 +139,6 @@ export class RouterState {
     try {
       const result = await operation();
       if (generation !== this.generation) return null;
-      this.pollError = "";
       return result;
     } catch (error) {
       if (generation !== this.generation || this.handleAuthError(error)) return null;
@@ -170,6 +169,7 @@ export class RouterState {
       return committed;
     }
     this.currentStatus = result;
+    this.pollError = "";
     this.statusUncertain = false;
     if (!this.warningServerKey) this.actionWarning = "";
     return true;
@@ -392,6 +392,10 @@ export class RouterState {
   };
 
   requireFreshStatus = (): boolean => {
+    if (this.pollError) {
+      this.actionError = "Нет связи с роутером. Обновите состояние перед изменением VPN.";
+      return false;
+    }
     if (!this.statusUncertain) return true;
     this.actionError = refreshRequired;
     return false;

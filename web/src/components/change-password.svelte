@@ -54,9 +54,8 @@
     }
 </script>
 
-<section class="panel">
     <div class="full-row">
-        <div class="row-main"><h3>Сменить пароль</h3></div>
+        <div class="row-main"><h3>Пароль администратора</h3><p>При смене пароля остальные сеансы завершатся.</p></div>
         <button
             class="btn"
             type="button"
@@ -72,7 +71,6 @@
             Пароль изменён. Остальные сеансы завершены.
         </p>
     {/if}
-</section>
 {#if open}
     <Dialog title="Сменить пароль" onclose={close} busy={submitting}>
         <form onsubmit={submit} aria-busy={submitting}>

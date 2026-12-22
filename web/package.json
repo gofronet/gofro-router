@@ -8,6 +8,7 @@
     "build": "vite build"
   },
   "dependencies": {
+    "@fontsource-variable/manrope": "5.3.2",
     "chart.js": "^4.5.0",
     "lucide-svelte": "^1.0.1",
     "sv-router": "^0.18.1",

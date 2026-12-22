@@ -215,7 +215,7 @@ IPv4 GeoIP tag catalogs.
 
 ## VPN setup
 
-In **Panel -> Change password**, enter the current administrator password and
+In **Settings -> Security -> Change password**, enter the current administrator password and
 the new password twice. The new password requires at least eight Unicode
 characters and at most 128 UTF-8 bytes. A successful change keeps the current
 browser signed in with new session/CSRF cookies and invalidates other sessions.

@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import ChevronRight from "lucide-svelte/icons/chevron-right";
-  import MoreHorizontal from "lucide-svelte/icons/more-horizontal";
+  import ArrowLeft from "lucide-svelte/icons/arrow-left";
+  import Pencil from "lucide-svelte/icons/pencil";
+  import Share from "lucide-svelte/icons/share-2";
   import Plus from "lucide-svelte/icons/plus";
 
   import { getAppContext } from "../app-context";
@@ -10,6 +12,8 @@
   import ServerDialogs, { type ServerDialogFlow } from "../components/server-dialogs.svelte";
   import ServerMarker from "../components/server-marker.svelte";
   import { p, route, serverManagementPath } from "../router";
+  import { formatAgo } from "../format";
+  import { protocol, serverState, supported } from "../domain/servers";
   import { friendNameSchema } from "../api/schemas";
   import type { FriendPeer, ManagedServerStatus, Profile } from "../domain/models";
 
@@ -21,8 +25,10 @@
   const busy = $derived(app.busy);
   const serverKey = $derived(typeof route.search.server === "string" ? route.search.server : "");
   const server = $derived(status.servers.find((item) => item.public_key === serverKey));
-  const core = $derived(server?.core && serverKey === status.active_server_key ? status.core : undefined);
-  const importedAvailability = $derived(server && !server.managed ? server.public_key === status.active_server_key && app.connected ? "Роутер подключён к этому серверу." : "Роутер не подтверждает подключение к этому импортированному профилю." : "");
+  const selected = $derived(serverKey === status.active_server_key);
+  const stale = $derived(Boolean(app.pollError || app.statusUncertain));
+  const core = $derived(!stale && server?.core && selected ? status.core : undefined);
+  const cannotChange = $derived(busy || stale);
   let details = $state<ManagedServerStatus | null>(null);
   let inspection = $state("");
   let updateResult = $state("");
@@ -33,6 +39,7 @@
   let peerName = $state("");
   let profile = $state<Profile | null>(null);
   let shareMessage = $state("");
+  let showProfile = $state(false);
   let dialogError = $state("");
   let maintenance = $state<Maintenance>(null);
   let editFlow = $state<ServerDialogFlow>(null);
@@ -57,7 +64,7 @@
     warpDialog = false;
     return true;
   }
-  function openPeer(flow: PeerFlow): void { app.clearActionError(); dialogError = ""; profile = null; shareMessage = ""; peerFlow = flow; }
+  function openPeer(flow: PeerFlow): void { app.clearActionError(); dialogError = ""; profile = null; shareMessage = ""; showProfile = false; peerFlow = flow; }
   function closePeer(): void { if (!busy) { peerFlow = null; profile = null; shareMessage = ""; } }
 
   async function inspect(key: string, label = "Проверка"): Promise<void> {
@@ -67,8 +74,8 @@
     if (!current(pending)) return;
     loadingDetails = false;
     inspectedAt = new Date();
-    if (result) { details = result; inspection = `${label}: сервер ответил, версия ${result.version}.`; }
-    else inspection = `${label} не выполнена${app.actionError ? `: ${app.actionError}` : "."}`;
+    details = result;
+    inspection = result ? `${label}: сервер ответил, версия ${result.version}.` : `Нет ответа от сервера${app.actionError ? `: ${app.actionError}` : "."}`;
   }
 
   async function checkUpdates(key: string): Promise<void> {
@@ -106,7 +113,7 @@
 
   async function savePeer(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (!server || !peerFlow || busy || (peerFlow.kind !== "create" && peerFlow.kind !== "edit")) return;
+    if (!server || !peerFlow || cannotChange || (peerFlow.kind !== "create" && peerFlow.kind !== "edit")) return;
     const parsed = friendNameSchema.safeParse(peerName);
     if (!parsed.success) { dialogError = "Введите имя от 1 до 60 символов без управляющих знаков."; return; }
     const name = parsed.data;
@@ -126,7 +133,7 @@
   }
 
   async function revokePeer(): Promise<void> {
-    if (!server || peerFlow?.kind !== "revoke" || busy) return;
+    if (!server || peerFlow?.kind !== "revoke" || cannotChange) return;
     const pending = request(server.public_key);
     const result = await app.revokeFriend(pending.key, peerFlow.peer.public_key);
     if (!current(pending)) return;
@@ -146,11 +153,18 @@
     profile = result;
   }
 
+  async function selectProfile(message: string) {
+    showProfile = true;
+    await tick();
+    document.querySelector<HTMLTextAreaElement>("#peer-profile")?.select();
+    shareMessage = message;
+  }
+
   async function copyProfile(): Promise<void> {
     if (!profile) return;
     const pending = request(serverKey);
     try { await navigator.clipboard.writeText(profile.profile); if (current(pending)) shareMessage = "Конфигурация скопирована."; }
-    catch { if (current(pending)) { document.querySelector<HTMLTextAreaElement>("#peer-profile")?.select(); shareMessage = "Выделите конфигурацию и скопируйте вручную."; } }
+    catch { if (current(pending)) await selectProfile("Скопируйте выделенный текст вручную."); }
   }
 
   function downloadProfile(): void {
@@ -164,11 +178,11 @@
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
-    } catch { document.querySelector<HTMLTextAreaElement>("#peer-profile")?.select(); shareMessage = "Выделите конфигурацию и сохраните вручную."; }
+    } catch { void selectProfile("Сохраните выделенный текст вручную."); }
   }
 
   async function maintain(): Promise<void> {
-    if (!server || !maintenance || busy) return;
+    if (!server || !maintenance || cannotChange) return;
     const action = maintenance;
     const pending = request(server.public_key);
     const result = action === "update" ? await app.updateManagedServer(pending.key) : await app.restartServer(pending.key);
@@ -180,9 +194,9 @@
   }
 
   async function saveWarp(): Promise<void> {
-    if (!server || busy || (warpEnable && !warpTerms)) return;
+    if (!server || cannotChange || (warpEnable && !warpTerms)) return;
     const pending = request(server.public_key);
-    const result = await app.setWarp(pending.key, warpEnable, warpTerms);
+    const result = await app.setWarp(pending.key, warpEnable, warpEnable && warpTerms);
     if (!current(pending)) return;
     if (!result && committed()) return;
     if (!result) { details = null; return error(); }
@@ -190,70 +204,296 @@
     warpDialog = false;
     inspectedAt = new Date();
   }
+
+  function openWarp(enable: boolean) {
+    app.clearActionError();
+    dialogError = "";
+    warpEnable = enable;
+    warpTerms = false;
+    warpDialog = true;
+  }
 </script>
 
-<svelte:head><title>Управление сервером · Gofro Router</title></svelte:head>
+<svelte:head><title>Управление сервером · Gofro VPN</title></svelte:head>
 
+<a class="text-link back" href={p("/servers")}><ArrowLeft class="icon" />Все серверы</a>
 {#if app.warningServerKey === serverKey}<OperationWarning onrefresh={() => inspect(serverKey)} />{/if}
 
 {#if !serverKey}
-  <section class="panel"><div class="panel-head"><h2>Выберите сервер</h2></div><div class="panel-body">{#each status.servers as item (item.public_key)}<a class="choice-button" href={serverManagementPath(item.public_key)}><ServerMarker emoji={item.emoji} /><span><strong>{item.name}</strong><small>{item.managed ? "Свой VPS" : "VPN-профиль"}</small></span><ChevronRight class="icon" /></a>{:else}<p class="small">Сначала добавьте свой VPS, чтобы управлять доступами друзей.</p>{/each}<div class="form-actions"><button class="btn primary" type="button" disabled={busy} onclick={() => editFlow = { kind: "vps" }}><Plus size={17} />Добавить свой VPS</button></div></div></section>
+  <section class="panel">
+    <div class="panel-head"><h1>Выберите сервер</h1></div>
+    <div class="panel-body">
+      {#each status.servers as item (item.public_key)}
+        <a class="choice-button" href={serverManagementPath(item.public_key)}>
+          <ServerMarker emoji={item.emoji} />
+          <span><strong>{item.name}</strong><small>{item.managed ? "Свой VPS" : "VPN-профиль"}</small></span>
+          <ChevronRight class="icon" />
+        </a>
+      {:else}
+        <p class="small">Сначала добавьте свой VPS, чтобы управлять доступами друзей.</p>
+      {/each}
+      <div class="form-actions">
+        <button class="btn primary" type="button" disabled={cannotChange} onclick={() => editFlow = { kind: "vps" }}>
+          <Plus size={17} />Добавить свой VPS
+        </button>
+      </div>
+    </div>
+  </section>
 {:else if !server}
-  <div class="management"><a class="text-link management-back" href={p("/servers")}>Все серверы</a><section class="panel empty"><h2>Сервер не найден</h2><p>Он удалён или ссылка устарела.</p></section></div>
+  <section class="panel empty"><h1>Сервер не найден</h1><p>Он удалён или ссылка устарела.</p></section>
 {:else}
-  <div class="management"><a class="text-link management-back" href={p("/servers")}>Все серверы</a><div class="section-caption management-heading"><div><h2>{server.name}</h2><p>{server.managed ? "Свой VPS" : "Импортированный профиль"} · <span class="mono">{server.endpoint}</span></p></div><button class="btn" type="button" disabled={busy} onclick={() => editFlow = { kind: "edit", publicKey: server.public_key }}>Настройки</button></div>
-    <section class="panel"><div class="panel-head"><h2>Доступность</h2><button class="btn" type="button" disabled={busy || !server.managed} onclick={() => inspect(server.public_key)}>Проверить</button></div><div class="panel-body">{#if inspectedAt}<p class="small muted">Последняя попытка: {inspectedAt.toLocaleString("ru-RU")}</p>{/if}<p class="management-result" role="status">{server.managed ? inspection || (loadingDetails ? "Проверяем сервер…" : "Ещё не проверено") : importedAvailability}</p></div></section>
-    {#if core}
+  {@const state = serverState(status, server, stale, app.connected)}
+  {@const enabled = selected && status.vpn_enabled}
+  <div class="section-caption management-heading">
+    <ServerMarker emoji={server.emoji} />
+    <div class="row-main"><h1>{server.name}</h1><p>{server.managed ? "Свой VPS" : "Импортированный профиль"} · <span class="mono">{server.endpoint}</span></p></div>
+    <button class="btn" type="button" disabled={cannotChange} onclick={() => editFlow = { kind: "edit", publicKey: server.public_key }}><Pencil size={16} />Изменить профиль</button>
+  </div>
+  <div class="management" class:managed={server.managed}>
+    <div class="stack">
       <section class="panel">
-        <details class="disclosure">
-          <summary>Gofro Core · Соединений: {core.connected}{#if core.stalled} · Без ответа: {core.stalled}{/if}</summary>
-          <div class="details-content">
-            {#if core.stalled}
-              <p class="small">{core.stalled < core.connected
-                ? "Часть соединений не отвечает дольше 3 секунд. Новые пакеты идут по оставшимся каналам."
-                : "Все соединения ждут ответа дольше 3 секунд. Если связь не восстановится, роутер подключится заново."}</p>
+        <div class="panel-head">
+          <h2>{protocol(server)}</h2>
+          <span class="tag {state.key}"><span class="dot"></span>{state.label}</span>
+        </div>
+        <div class="panel-body">
+          {#if !supported(status, server)}
+            <p class="notice">На этом роутере доступен только Gofro Core.</p>
+          {/if}
+          {#if core?.stalled}
+            <p class="notice warning" role="status">{core.stalled < core.connected
+              ? "Часть соединений не отвечает дольше 3 секунд. Новые пакеты идут по оставшимся каналам."
+              : "Все соединения ждут ответа дольше 3 секунд. Если связь не восстановится, роутер подключится заново."}</p>
+          {/if}
+          <dl class="key-values">
+            {#if !stale && selected && status.peer}
+              <div><dt>{server.core ? "Последняя проверка связи" : "Последний обмен ключами"}</dt><dd>{formatAgo(status.peer.handshake_age_seconds)}</dd></div>
             {/if}
-            <p class="small">С момента запуска на роутере установлено соединений: {core.sessions}. Отброшено пакетов: {core.dropped}.</p>
-            {#if core.dropped_queue !== undefined}
-              <p class="small">При переполнении очереди: {core.dropped_queue}. Для снижения нагрузки TCP: {core.dropped_early}.</p>
-              <p class="small">При обрыве или отсутствии связи: {core.dropped_offline}. Неподдерживаемые пакеты или неверный адрес: {core.dropped_invalid}.</p>
-              <p class="small muted">Сигналов перегрузки ECN: {core.ecn_marked}. Эти пакеты переданы с отметкой о перегрузке.</p>
+            {#if core}
+              <div><dt>Соединений</dt><dd>{core.connected}</dd></div>
+              {#if core.stalled}<div><dt>Без ответа</dt><dd>{core.stalled}</dd></div>{/if}
+              <div><dt>Соединений с запуска</dt><dd>{core.sessions}</dd></div>
+              <div><dt>Отброшено пакетов</dt><dd>{core.dropped}</dd></div>
+            {/if}
+          </dl>
+          {#if core?.dropped_queue !== undefined}
+            <details class="disclosure diagnostics">
+              <summary>Диагностика трафика</summary>
+              <dl class="key-values">
+                <div><dt>Переполнение очереди</dt><dd>{core.dropped_queue}</dd></div>
+                <div><dt>Снижение нагрузки TCP</dt><dd>{core.dropped_early ?? "—"}</dd></div>
+                <div><dt>Отсутствие связи</dt><dd>{core.dropped_offline ?? "—"}</dd></div>
+                <div><dt>Неверный адрес или пакет</dt><dd>{core.dropped_invalid ?? "—"}</dd></div>
+                <div><dt>Передано с отметкой ECN</dt><dd>{core.ecn_marked ?? "—"}</dd></div>
+              </dl>
+            </details>
+          {/if}
+          <button class="btn w-full" type="button" disabled={cannotChange || (!enabled && !supported(status, server))}
+            onclick={() => editFlow = enabled ? { kind: "disconnect" } : { kind: "connect", publicKey: server.public_key }}>
+            {enabled ? "Отключить VPN" : "Подключить VPN"}
+          </button>
+          {#if !server.managed}<p class="support-text">Доступами и обновлениями управляет владелец сервера.</p>{/if}
+        </div>
+      </section>
+      {#if server.managed}
+        <section class="panel">
+          <div class="panel-head"><h2>Состояние VPS</h2>
+            <button class="btn" type="button" disabled={busy} onclick={() => inspect(server.public_key)}>Проверить</button>
+          </div>
+          <div class="panel-body">
+            <p role="status">{loadingDetails ? "Проверяем сервер…" : inspection || "Ещё не проверено"}</p>
+            {#if inspectedAt}<p class="small muted mt-2">Последняя проверка: {inspectedAt.toLocaleString("ru-RU")}</p>{/if}
+          </div>
+          <details class="disclosure maintenance">
+            <summary>Обслуживание</summary>
+            <div class="details-content">
+              <div class="management-actions">
+                <button class="btn" type="button" disabled={busy} onclick={() => checkUpdates(server.public_key)}>Проверить обновления</button>
+                <button class="btn" type="button" disabled={cannotChange} onclick={() => { app.clearActionError(); dialogError = ""; maintenance = "update"; }}>Обновить</button>
+                <button class="btn" type="button" disabled={cannotChange} onclick={() => { app.clearActionError(); dialogError = ""; maintenance = "restart"; }}>Перезапустить VPN</button>
+              </div>
+              {#if checkedAt}<p class="small mt-3" role="status">{checkedAt.toLocaleString("ru-RU")}. {updateResult}</p>{/if}
+            </div>
+          </details>
+        </section>
+      {/if}
+    </div>
+    {#if server.managed}
+      <div class="stack">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Cloudflare WARP</h2>
+            {#if details?.warp}
+              <span class="tag" class:connected={details.warp.connected} class:warning={details.warp.enabled && !details.warp.connected}>
+                <span class="dot"></span>
+                {details.warp.connected ? "Подключён" : details.warp.enabled ? "Нет связи" : details.warp.installed ? "Отключён" : "Не установлен"}
+              </span>
             {/if}
           </div>
-        </details>
-      </section>
+          <div class="panel-body">
+            {#if details?.warp}
+              <p class="muted small">WARP действует только для правил «VPN → WARP». Остальной трафик VPN и SSH идёт через IP вашего VPS. Выбрать страну нельзя.</p>
+              {#if details.warp.enabled && !details.warp.connected}<p class="notice warning mt-3">WARP включён, но связь не подтверждена. Трафик WARP не выходит напрямую.</p>{/if}
+              <div class="management-actions mt-5">
+                <button class="btn" type="button" disabled={cannotChange} onclick={() => openWarp(true)}>{details.warp.enabled ? "Переподключить" : "Включить"}</button>
+                {#if details.warp.enabled}<button class="btn" type="button" disabled={cannotChange} onclick={() => openWarp(false)}>Отключить</button>{/if}
+              </div>
+            {:else}
+              <p class="muted small" role="status">{loadingDetails ? "Получаем состояние WARP…" : details ? "Для WARP требуется обновление серверного пакета Gofro." : "Проверьте сервер, чтобы получить состояние WARP."}</p>
+            {/if}
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Доступы друзей {#if activePeers !== null}<span class="count">{activePeers}</span>{/if}</h2>
+            <button class="btn primary" type="button" disabled={cannotChange || !details} onclick={() => { peerName = ""; openPeer({ kind: "create" }); }}><Plus class="icon" />Создать доступ</button>
+          </div>
+          {#if details}
+            {#each peers as peer (peer.public_key)}
+              <article class="full-row peer-row">
+                <div class="row-main"><h3>{peer.name}</h3><p>{peer.can_share ? "Доступ активен" : "Активен. Для этого доступа профиль не сохранён."}</p></div>
+                {#if peer.can_share}
+                  <button class="btn share" type="button" disabled={busy} aria-label={`Поделиться: ${peer.name}`} onclick={() => openShare(peer)}><Share size={17} /><span>Поделиться</span></button>
+                {/if}
+                <button class="icon-btn" type="button" disabled={cannotChange} aria-label={`Изменить доступ ${peer.name}`} onclick={() => { peerName = peer.name; openPeer({ kind: "edit", peer }); }}><Pencil size={17} /></button>
+              </article>
+            {:else}
+              <div class="empty"><h3>Пока нет доступов</h3><p>Для каждого друга создайте отдельный доступ.</p></div>
+            {/each}
+          {:else}
+            <div class="panel-body"><p class="muted">{loadingDetails ? "Запрашиваем данные сервера…" : "Проверьте сервер, чтобы загрузить доступы."}</p>
+              {#if !loadingDetails}<button class="btn mt-3" type="button" disabled={busy} onclick={() => inspect(server.public_key)}>Повторить</button>{/if}
+            </div>
+          {/if}
+        </section>
+      </div>
     {/if}
-    {#if server.managed}
-      <section class="panel"><div class="panel-head"><h2>Cloudflare WARP</h2><div class="row-actions">{#if details?.warp}<button class="btn" type="button" disabled={busy} onclick={() => { app.clearActionError(); dialogError = ""; warpEnable = true; warpTerms = false; warpDialog = true; }}>{details.warp.enabled ? "Переподключить" : "Включить"}</button>{#if details.warp.enabled}<button class="btn" type="button" disabled={busy} onclick={() => { app.clearActionError(); dialogError = ""; warpEnable = false; warpDialog = true; }}>Отключить</button>{/if}{/if}</div></div><div class="panel-body"><p class="management-result" role="status">{!details ? "Проверьте сервер, чтобы получить состояние WARP." : !details.warp ? "Для WARP требуется обновление серверного пакета Gofro." : details.warp.connected ? "WARP подключён." : details.warp.enabled ? "WARP включён, но подключение не подтверждено. WARP-трафик не выходит напрямую." : details.warp.installed ? "WARP установлен, но отключён." : "WARP не установлен."}</p><p class="small">Только правила «VPN → WARP» используют этот выход. Остальной VPN-трафик и SSH остаются на обычном IP VPS. WARP не гарантирует доступ к конкретным сайтам и не позволяет выбрать страну.</p></div></section>
-      <section class="panel"><div class="panel-head"><h2>Доступы друзей {#if activePeers !== null}<span class="count">{activePeers}</span>{/if}</h2><button class="btn primary" type="button" disabled={busy || !details} onclick={() => { peerName = ""; openPeer({ kind: "create" }); }}>Создать доступ</button></div>
-        {#if details}{#each peers as peer (peer.public_key)}<article class="full-row peer-row"><div class="row-main"><h3>{peer.name}</h3><p>Доступ активен</p></div><div class="row-actions">{#if peer.can_share}<button class="btn" type="button" disabled={busy} onclick={() => openShare(peer)}>Поделиться</button>{:else}<span class="small muted">Профиль для этого старого доступа не хранится, поэтому поделиться им нельзя.</span>{/if}<button class="icon-btn" type="button" disabled={busy} aria-label={`Изменить доступ ${peer.name}`} onclick={() => { peerName = peer.name; openPeer({ kind: "edit", peer }); }}><MoreHorizontal size={19} /></button></div></article>{:else}<div class="empty"><h3>Пока нет доступов</h3><p>Для каждого друга создайте отдельный доступ.</p></div>{/each}{:else}<div class="empty"><h3>{loadingDetails ? "Получаем доступы" : "Доступы недоступны"}</h3><p>{loadingDetails ? "Запрашиваем данные сервера." : "Повторите проверку сервера, чтобы загрузить доступы."}</p>{#if !loadingDetails}<button class="btn" type="button" disabled={busy} onclick={() => inspect(server.public_key)}>Повторить</button>{/if}</div>{/if}
-      </section>
-      <section class="panel"><details class="disclosure"><summary>Обслуживание</summary><div class="details-content"><div class="management-actions"><button class="btn" type="button" disabled={busy} onclick={() => checkUpdates(server.public_key)}>Проверить обновления</button><button class="btn" type="button" disabled={busy} onclick={() => { app.clearActionError(); dialogError = ""; maintenance = "update"; }}>Обновить</button><button class="btn" type="button" disabled={busy} onclick={() => { app.clearActionError(); dialogError = ""; maintenance = "restart"; }}>Перезапустить VPN</button></div>{#if checkedAt}<p class="management-result" role="status">Последняя проверка: {checkedAt.toLocaleString("ru-RU")}. {updateResult}</p>{/if}</div></details></section>
-    {:else}<p class="support-text">Доступами и обновлениями управляет владелец сервера.</p>{/if}
   </div>
 {/if}
 
-{#if peerFlow?.kind === "create"}
-  <Dialog title="Доступ другу" onclose={closePeer} {busy}><form onsubmit={savePeer}><label class="field">Имя друга<input bind:value={peerName} required maxlength="120" autocomplete="off" /></label>{#if characterCount(peerName) > 60}<p class="error" role="alert">Название не должно быть длиннее 60 символов.</p>{/if}{#if dialogError || app.actionError}<p class="error" role="alert">{dialogError || app.actionError}</p>{/if}<div class="form-actions"><button class="btn primary" type="submit" disabled={busy || characterCount(peerName) > 60}>Создать доступ</button></div></form></Dialog>
-{:else if peerFlow?.kind === "edit"}
-  {@const peer = peerFlow.peer}
-  <Dialog title="Изменить доступ" onclose={closePeer} {busy}><form onsubmit={savePeer}><label class="field">Имя друга<input bind:value={peerName} required maxlength="120" autocomplete="off" /></label>{#if characterCount(peerName) > 60}<p class="error" role="alert">Название не должно быть длиннее 60 символов.</p>{/if}{#if dialogError || app.actionError}<p class="error" role="alert">{dialogError || app.actionError}</p>{/if}<div class="form-actions"><button class="btn ghost danger" type="button" disabled={busy} onclick={() => openPeer({ kind: "revoke", peer })}>Отозвать</button><button class="btn primary" type="submit" disabled={busy || characterCount(peerName) > 60}>Сохранить</button></div></form></Dialog>
+{#snippet feedback()}
+  {#if dialogError || app.actionError}
+    <p class="error" role="alert">{dialogError || app.actionError}</p>
+  {/if}
+  {#if stale}
+    <p class="notice warning mt-3" role="status">
+      Состояние роутера не подтверждено.
+      <button class="text-link" type="button" disabled={busy} onclick={app.refresh}>Обновить состояние</button>
+    </p>
+  {/if}
+{/snippet}
+
+{#if peerFlow?.kind === "create" || peerFlow?.kind === "edit"}
+  {@const peer = peerFlow.kind === "edit" ? peerFlow.peer : null}
+  {@const tooLong = characterCount(peerName) > 60}
+  <Dialog title={peer ? "Изменить доступ" : "Доступ другу"} onclose={closePeer} {busy}>
+    <form onsubmit={savePeer}>
+      <label class="field">Имя друга
+        <input bind:value={peerName} required maxlength="120" autocomplete="off" disabled={busy} aria-invalid={tooLong} />
+      </label>
+      {#if tooLong}<p class="error" role="alert">Имя не должно быть длиннее 60 символов.</p>{/if}
+      {@render feedback()}
+      <div class="form-actions">
+        {#if peer}
+          <button class="btn ghost danger" type="button" disabled={cannotChange} onclick={() => openPeer({ kind: "revoke", peer })}>Отозвать</button>
+        {/if}
+        <button class="btn primary" type="submit" disabled={cannotChange || tooLong}>
+          {busy ? "Сохраняем…" : peer ? "Сохранить" : "Создать доступ"}
+        </button>
+      </div>
+    </form>
+  </Dialog>
 {:else if peerFlow?.kind === "revoke"}
   {@const peer = peerFlow.peer}
-  <Dialog title="Отозвать доступ?" onclose={closePeer} {busy}><p class="dialog-intro">{peer.name} больше не сможет пользоваться этим доступом. Ваше подключение, другие доступы и роутер не изменятся.</p>{#if dialogError || app.actionError}<p class="error" role="alert">{dialogError || app.actionError}</p>{/if}<div class="form-actions"><button class="btn ghost" type="button" disabled={busy} onclick={() => peerFlow = { kind: "edit", peer }}>Отмена</button><button class="btn danger" type="button" disabled={busy} onclick={revokePeer}>Отозвать</button></div></Dialog>
+  <Dialog title="Отозвать доступ?" onclose={closePeer} {busy}>
+    <p class="dialog-intro">Профиль «{peer.name}» перестанет работать. Ваше подключение и доступы других друзей сохранятся.</p>
+    {@render feedback()}
+    <div class="form-actions">
+      <button class="btn ghost" type="button" disabled={busy} onclick={() => openPeer({ kind: "edit", peer })}>Отмена</button>
+      <button class="btn primary danger" type="button" disabled={cannotChange} onclick={revokePeer}>{busy ? "Отзываем…" : "Отозвать"}</button>
+    </div>
+  </Dialog>
 {:else if peerFlow?.kind === "share"}
   {@const peer = peerFlow.peer}
-  <Dialog title="Поделиться доступом" onclose={closePeer} {busy}><p class="dialog-intro">Конфигурация для {peer.name}.</p>{#if profile}<label class="field">Конфигурация<textarea id="peer-profile" readonly value={profile.profile} spellcheck="false"></textarea></label><p class="small">Импорт у друга: VPN → Добавить → Файл настроек VPN.</p><div class="form-actions peer-share-actions"><button class="btn" type="button" onclick={copyProfile}>Копировать текст</button><button class="btn primary" type="button" onclick={downloadProfile}>Скачать {server?.core ? "gofro-core.json" : "wg.conf"}</button></div><p class="management-result" role="status">{shareMessage}</p>{:else if busy}<p class="dialog-intro">Получаем конфигурацию доступа…</p>{:else}<p class="error" role="alert">{dialogError || app.actionError || "Конфигурация недоступна."}</p><button class="btn" type="button" onclick={() => openShare(peer)}>Повторить</button>{/if}</Dialog>
-{/if}
-{#if maintenance}<Dialog title={maintenance === "update" ? "Обновить VPN на сервере?" : "Перезапустить VPN на сервере?"} onclose={() => { if (!busy) maintenance = null; }} {busy}><p class="dialog-intro">Подключение прервётся у вас и у всех друзей.</p>{#if dialogError || app.actionError}<p class="error" role="alert">{dialogError || app.actionError}</p>{/if}<div class="form-actions"><button class="btn ghost" type="button" disabled={busy} onclick={() => maintenance = null}>Отмена</button><button class="btn primary" type="button" disabled={busy} onclick={maintain}>{maintenance === "update" ? "Обновить" : "Перезапустить"}</button></div></Dialog>{/if}
-<ServerDialogs bind:flow={editFlow} />
-{#if warpDialog}
-  <Dialog title={warpEnable ? "Включить WARP на VPS?" : "Отключить WARP на VPS?"} onclose={() => { if (!busy) warpDialog = false; }} {busy}>
-    <p class="dialog-intro">{warpEnable ? "Gofro получит WARP-профиль через wgcf (неофициальную утилиту регистрации из подписанного пакета). Трафик пойдёт через WireGuard в ядре Linux, без WARP/MASQUE-клиента или userspace-прокси. Существующая сторонняя установка WARP не будет перезаписана." : "WARP отключится для всех роутеров этого VPS. Сайты с правилом «VPN → WARP» станут недоступны, без перехода на обычный IP. Обычный VPN продолжит работать."}</p>
-    {#if warpEnable}
-      <label class="checkbox-field"><input type="checkbox" bind:checked={warpTerms} disabled={busy} /><span>Я принимаю <a href="https://www.cloudflare.com/application/terms/" target="_blank" rel="noreferrer">условия Cloudflare WARP</a> и разрешаю регистрацию и настройку WireGuard-выхода на VPS.</span></label>
+  <Dialog title="Поделиться доступом" onclose={closePeer} {busy}>
+    <p class="dialog-intro">Профиль для «{peer.name}» содержит закрытый ключ. Отправьте его только получателю.</p>
+    {#if profile}
+      <p class="small">Импорт у друга: Серверы → Добавить сервер → Файл настроек VPN.</p>
+      <button class="text-link mt-2" aria-expanded={showProfile} type="button" onclick={() => showProfile = !showProfile}>
+        {showProfile ? "Скрыть конфигурацию" : "Показать конфигурацию"}
+      </button>
+      {#if showProfile}
+        <label class="field">Конфигурация<textarea id="peer-profile" readonly value={profile.profile} spellcheck="false"></textarea></label>
+      {/if}
+      <div class="form-actions peer-share-actions">
+        <button class="btn" type="button" onclick={copyProfile}>Копировать текст</button>
+        <button class="btn primary" type="button" onclick={downloadProfile}>Скачать {server?.core ? "gofro-core.json" : "wg.conf"}</button>
+      </div>
+      {#if shareMessage}<p class="small mt-3" role="status">{shareMessage}</p>{/if}
+    {:else if busy}<p class="dialog-intro">Получаем конфигурацию доступа…</p>
+    {:else}
+      <p class="error" role="alert">{dialogError || app.actionError || "Конфигурация недоступна."}</p>
+      <button class="btn" type="button" onclick={() => openShare(peer)}>Повторить</button>
     {/if}
-    {#if dialogError || app.actionError}<p class="error" role="alert">{dialogError || app.actionError}</p>{/if}
-    <div class="form-actions"><button class="btn ghost" type="button" disabled={busy} onclick={() => warpDialog = false}>Отмена</button><button class="btn primary" type="button" disabled={busy || (warpEnable && !warpTerms)} onclick={saveWarp}>{busy ? "Настраиваем…" : warpEnable ? "Установить и включить" : "Отключить"}</button></div>
   </Dialog>
 {/if}
+
+{#if maintenance}
+  {@const update = maintenance === "update"}
+  <Dialog title={update ? "Обновить VPN на сервере?" : "Перезапустить VPN на сервере?"} onclose={() => maintenance = null} {busy}>
+    <p class="dialog-intro">Подключение прервётся у вас и у всех друзей.</p>
+    {@render feedback()}
+    <div class="form-actions">
+      <button class="btn ghost" type="button" disabled={busy} onclick={() => maintenance = null}>Отмена</button>
+      <button class="btn primary" type="button" disabled={cannotChange} onclick={maintain}>
+        {update ? busy ? "Обновляем…" : "Обновить" : busy ? "Перезапускаем…" : "Перезапустить"}
+      </button>
+    </div>
+  </Dialog>
+{/if}
+<ServerDialogs bind:flow={editFlow} />
+{#if warpDialog}
+  <Dialog title={warpEnable ? "Включить WARP на VPS?" : "Отключить WARP на VPS?"} onclose={() => warpDialog = false} {busy}>
+    {#if warpEnable}
+      <p class="dialog-intro">Сайты с маршрутом «VPN → WARP» будут открываться через Cloudflare. Адрес VPS для остального трафика сохранится.</p>
+      <p class="notice">Для регистрации Gofro использует неофициальную утилиту wgcf из подписанного пакета. Трафик пойдёт через WireGuard в ядре Linux. Сторонняя установка WARP останется без изменений.</p>
+      <label class="checkbox-field">
+        <input type="checkbox" bind:checked={warpTerms} disabled={busy} />
+        <span>Я принимаю <a href="https://www.cloudflare.com/application/terms/" target="_blank" rel="noreferrer">условия Cloudflare WARP</a> и разрешаю регистрацию и настройку WireGuard на VPS.</span>
+      </label>
+    {:else}
+      <p class="dialog-intro">WARP отключится для всех роутеров этого VPS. Сайты с правилом «VPN → WARP» станут недоступны, без перехода на обычный IP. Обычный VPN продолжит работать.</p>
+    {/if}
+    {@render feedback()}
+    <div class="form-actions">
+      <button class="btn ghost" type="button" disabled={busy} onclick={() => warpDialog = false}>Отмена</button>
+      <button class="btn primary" type="button" disabled={cannotChange || (warpEnable && !warpTerms)} onclick={saveWarp}>
+        {busy ? "Настраиваем…" : warpEnable ? "Установить и включить" : "Отключить"}
+      </button>
+    </div>
+  </Dialog>
+{/if}
+
+<style>
+  .back { margin: -10px 0 16px; }
+  .management-heading { padding-bottom: var(--gap); margin-bottom: var(--gap); border-bottom: 1px solid var(--border); }
+  .management-heading :global(.country-code) { font-size: 28px; }
+  .management { max-width: 680px; }
+  .management.managed { max-width: none; display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: clamp(32px, 5vw, 72px); }
+  .panel-head { min-height: 54px; }
+  .stack + .stack .panel:first-child .panel-body { border-top: 1px solid var(--line); padding-top: 14px; }
+  .key-values + .btn, .diagnostics + .btn { margin-top: 10px; }
+  .management-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+  .maintenance, .diagnostics { border-top: 1px solid var(--line); }
+  .diagnostics { padding-inline: 0; }
+  .peer-row { gap: 12px; }
+  .peer-share-actions .btn { flex: 1 1 150px; }
+  @media (max-width: 800px), (min-width: 901px) and (max-width: 1070px) {
+    .management.managed { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 600px) {
+    .management-heading .btn { width: 100%; }
+    .management-actions .btn { flex: 1 1 140px; }
+    .share span { display: none; }
+    .peer-row { gap: 8px; }
+  }
+</style>

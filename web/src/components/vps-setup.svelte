@@ -10,6 +10,7 @@
     let {
         app,
         coreOnly,
+        stale,
         running = $bindable(false),
         onadded,
         onclose,
@@ -19,8 +20,9 @@
             "busy" | "actionError" | "bootstrapServer" | "resetHostPin"
         >;
         coreOnly: boolean;
+        stale: boolean;
         running?: boolean;
-        onadded?: () => Promise<void>;
+        onadded?: () => void;
         onclose: () => void;
     } = $props();
 
@@ -54,7 +56,7 @@
 
     async function bootstrap(event: SubmitEvent) {
         event.preventDefault();
-        if (busy) return;
+        if (busy || stale) return;
         const sshPort = Number(port);
         if (
             !name.trim() ||
@@ -107,7 +109,7 @@
         } finally {
             password = "";
         }
-        if (setup === "complete") await onadded?.();
+        if (setup === "complete") onadded?.();
     }
 
     async function resetHostPin() {
@@ -216,7 +218,7 @@
         >
     </div>
 {:else if setup !== "running"}
-    {#if error || app.actionError}
+    {#if setup === "failed" && (error || app.actionError)}
         <p class="error bootstrap-error" role="alert">
             {error || app.actionError}
         </p>
@@ -232,17 +234,20 @@
         </div>
     {/if}
     <form onsubmit={bootstrap}>
-        {#if coreOnly}
-            <p class="dialog-intro">Gofro Core · TLS 1.3</p>
-        {:else}
-            <label class="field">
-                Транспорт
-                <select bind:value={preferCore}>
-                    <option value={true}>Gofro Core · TLS 1.3</option>
-                    <option value={false}>WireGuard · совместимость</option>
-                </select>
-            </label>
+        {#if !coreOnly}
+            <div class="segmented transport" role="group" aria-label="Транспорт">
+                <button type="button" aria-pressed={core} onclick={() => preferCore = true}>Gofro Core</button>
+                <button type="button" aria-pressed={!core} onclick={() => preferCore = false}>WireGuard</button>
+            </div>
         {/if}
+        <p class="dialog-intro small">
+            {#if core}
+                Для Gofro Core (TLS 1.3) нужен отдельный VPS со свободным TCP-портом 443.
+                {#if !coreOnly}Если на VPS уже работает WireGuard, выберите его выше.{/if}
+            {:else}
+                Для существующего сервера WireGuard. Домен для TLS не требуется.
+            {/if}
+        </p>
         <label class="field">
             Название
             <input
@@ -256,11 +261,9 @@
             <label class="field">
                 Доменное имя VPS для TLS
                 <input bind:value={serverName} required maxlength="253"
-                    placeholder="vpn.example.org" autocomplete="off" />
-                <span class="field-help">Нужен отдельный VPS с доступным TCP-портом 443.
-                    Мастер включит пересылку IPv4 и создаст закрытый центр сертификации на VPS.
-                    Для активного VPN роутер раз в сутки проверяет сроки сертификатов по SSH и при необходимости продлевает их.
-                    {#if !coreOnly}Для текущего сервера с WireGuard выберите режим совместимости.{/if}</span>
+                    placeholder="vpn.example.org" autocomplete="off" autocapitalize="off" spellcheck="false" />
+                <span class="field-help">Мастер включит пересылку IPv4 и создаст закрытый центр сертификации на VPS.
+                    Для активного VPN роутер ежедневно проверяет сертификаты по SSH и продлевает их при необходимости.</span>
             </label>
         {/if}
         <label class="field">
@@ -297,8 +300,11 @@
         <p class="field-help">
             Пароль используется только для настройки и не сохраняется.
         </p>
+        {#if setup === "idle" && error}
+            <p class="error" role="alert">{error}</p>
+        {/if}
         <div class="form-actions">
-            <button class="btn primary" type="submit" disabled={busy}>
+            <button class="btn primary" type="submit" disabled={busy || stale}>
                 {setup === "failed"
                     ? "Повторить настройку"
                     : "Настроить сервер"}
@@ -308,6 +314,8 @@
 {/if}
 
 <style>
+    .transport { display: flex; margin-bottom: 12px; }
+    .transport button { flex: 1; }
     .bootstrap-progress {
         border: 1px solid var(--border);
         border-radius: 10px;

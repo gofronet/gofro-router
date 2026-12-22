@@ -2,6 +2,8 @@
     import { onMount } from "svelte";
     import { getAppContext } from "../app-context";
     import PasswordInput from "../components/password-input.svelte";
+    import Brand from "../components/brand.svelte";
+    import ThemeToggle from "../components/theme-toggle.svelte";
 
     const app = getAppContext();
     const authState = $derived(app.authState);
@@ -87,9 +89,7 @@
 
 <main class="access-page">
     <section class="access-card" aria-labelledby="access-title">
-        <div class="brand access-brand">
-            <strong>Gofro</strong><span>VPN</span>
-        </div>
+        <div class="access-brand"><Brand /><ThemeToggle /></div>
         {#if authState === "setup" && setupMethod === "code"}
             <ol class="setup-progress" aria-label="Ход настройки">
                 <li class="current"><span>1</span>Пароль</li>
@@ -100,6 +100,7 @@
             <h1 id="access-title">
                 {authState === "setup" ? "Придумайте пароль" : "Вход в панель"}
             </h1>
+            {#if authState === "login"}<p class="access-note">Введите пароль администратора Gofro VPN.</p>{/if}
             {#if authState === "setup" && setupMethod === "code" && setupSecondsLeft !== null}<p
                     class="access-note"
                 >
@@ -111,9 +112,9 @@
             {#if authState === "setup" && setupMethod !== "code"}
                 <p class="error" role="alert">
                     Требуется миграция OpenWrt. Обновите Gofro VPN: настройка
-                    доступна только по одноразовому коду `gofro setup`.
+                    доступна только по одноразовому коду <code>gofro setup</code>.
                 </p>
-            {:else}<form class:mt-0={authState === "login"} onsubmit={submit}>
+            {:else}<form onsubmit={submit}>
                     {#if authState === "setup"}
                         <PasswordInput
                             label="Код установки"

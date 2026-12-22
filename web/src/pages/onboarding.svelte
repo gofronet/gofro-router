@@ -3,15 +3,18 @@
     import Server from "lucide-svelte/icons/server";
     import Upload from "lucide-svelte/icons/upload";
     import { getAppContext } from "../app-context";
+    import { supported } from "../domain/servers";
     import ServerDialogs, {
         type ServerDialogFlow,
     } from "../components/server-dialogs.svelte";
     import OperationWarning from "../components/operation-warning.svelte";
+    import Brand from "../components/brand.svelte";
+    import ThemeToggle from "../components/theme-toggle.svelte";
 
     const app = getAppContext();
     const onboarding = $derived(app.onboarding);
     const busy = $derived(app.busy);
-    const hasServer = $derived(app.hasStatus && app.status.servers.length > 0);
+    const hasServer = $derived(app.hasStatus && app.status.servers.some(server => supported(app.status, server)));
     let flow = $state<ServerDialogFlow>(null);
 
     async function finish() {
@@ -23,9 +26,7 @@
 
 <main class="access-page">
     <section class="access-card" aria-labelledby="onboarding-title">
-        <div class="brand access-brand">
-            <strong>Gofro</strong><span>VPN</span>
-        </div>
+        <div class="access-brand"><Brand /><ThemeToggle /></div>
         <ol class="setup-progress" aria-label="Ход настройки">
             <li
                 class:done={onboarding?.step === "server" ||
@@ -44,7 +45,8 @@
                 <h1 id="onboarding-title">Настройка Gofro VPN</h1>
                 <p class="access-note">Получаем состояние настройки...</p>
             {:else if onboarding.step === "server"}
-                <h1 id="onboarding-title">Подключите VPN</h1>
+                <h1 id="onboarding-title">{hasServer ? "Сервер добавлен" : "Добавьте сервер"}</h1>
+                <p class="access-note">{hasServer ? "Откройте панель, чтобы проверить подключение или выбрать сервер." : "Выберите способ настройки. Сервер можно добавить и позже."}</p>
                 {#if app.hasStatus}
                     <div class="setup-choices">
                         <button
@@ -69,6 +71,7 @@
                             <Server size={20} />
                             <span>
                                 <strong>Подключить свой сервер</strong>
+                                <small>Настройка VPS по SSH</small>
                             </span>
                             <ChevronRight size={20} />
                         </button>
@@ -87,7 +90,9 @@
                     </p>
                 {/if}
                 <button
-                    class="btn ghost access-submit"
+                    class="btn access-submit"
+                    class:primary={hasServer}
+                    class:ghost={!hasServer}
                     type="button"
                     onclick={finish}
                     disabled={busy}

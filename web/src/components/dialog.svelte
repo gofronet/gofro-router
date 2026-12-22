@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onMount, tick } from "svelte";
     import X from "lucide-svelte/icons/x";
+    import LoaderCircle from "lucide-svelte/icons/loader-circle";
     import type { Snippet } from "svelte";
 
     let {
@@ -23,8 +24,9 @@
         if (!busy) onclose();
     }
     function cancel(event: Event) {
-        if (busy) event.preventDefault();
-        else onclose();
+        // The parent can return to an earlier step in the same open dialog.
+        event.preventDefault();
+        close();
     }
     function backdrop(event: MouseEvent) {
         if (event.target !== dialog || !dialog) return;
@@ -38,40 +40,30 @@
             close();
     }
 
+    function focusContent() {
+        if (!dialog?.open) return;
+        dialog.scrollTop = 0;
+        const first = dialog.querySelector<HTMLElement>(
+            '.dialog-body :is(input:not([type="hidden"]):not([type="file"]), textarea, select, button, a[href]):not(:disabled)',
+        );
+        first?.focus({ preventScroll: true });
+    }
+
     onMount(() => {
         restoreFocus = document.activeElement;
         dialog?.showModal();
-        void tick().then(() =>
-            dialog
-                ?.querySelector<HTMLElement>(
-                    'input:not([type="hidden"]):not(:disabled), textarea:not(:disabled), select:not(:disabled), button:not(:disabled)',
-                )
-                ?.focus(),
-        );
+        void tick().then(focusContent);
         return () => {
             if (dialog?.open) dialog.close();
             if (restoreFocus instanceof HTMLElement && restoreFocus.isConnected)
-                restoreFocus.focus();
+                restoreFocus.focus({ preventScroll: true });
         };
     });
 
     $effect(() => {
         const changed = previousTitle !== undefined && title !== previousTitle;
         previousTitle = title;
-        if (
-            changed &&
-            dialog &&
-            (document.activeElement === document.body ||
-                document.activeElement === dialog)
-        ) {
-            void tick().then(() =>
-                dialog
-                    ?.querySelector<HTMLElement>(
-                        'input:not([type="hidden"]):not(:disabled), textarea:not(:disabled), select:not(:disabled), button:not(:disabled)',
-                    )
-                    ?.focus(),
-            );
-        }
+        if (changed) void tick().then(focusContent);
     });
 </script>
 
@@ -86,10 +78,13 @@
         <button
             class="icon-btn"
             type="button"
-            aria-label="Закрыть"
+            aria-label={busy ? "Выполняем операцию" : "Закрыть"}
             disabled={busy}
-            onclick={close}><X class="icon" /></button
+            onclick={close}
         >
+            {#if busy}<LoaderCircle class="icon motion-safe:animate-spin" />
+            {:else}<X class="icon" />{/if}
+        </button>
     </div>
     <div class="dialog-body">{@render children()}</div>
 </dialog>
