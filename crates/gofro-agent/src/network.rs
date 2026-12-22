@@ -1,9 +1,10 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -17,6 +18,21 @@ const SERVICE_COMMAND: &str = "/usr/libexec/gofro/service";
 const TUNNEL_COMMAND: &str = "/usr/libexec/gofro/tunnel";
 const LEGACY_TUNNEL_ADDRESS: &str = "10.202.0.2/32";
 const DEVICE_PRIVATE_KEY: &str = "/etc/wireguard/client.key";
+const CORE_DIR: &str = "/tmp/gofro-core";
+const CORE_PROFILE: &str = "/tmp/gofro-core/client.json";
+const CORE_STATUS: &str = "/tmp/gofro-core/status.json";
+const CORE_SERVICE: &str = "gofro-core";
+
+pub(crate) fn core_only() -> Result<bool> {
+    Ok(Path::new("/etc/gofro/core-only").try_exists()?)
+}
+
+pub(crate) fn require_wireguard() -> Result<()> {
+    if core_only()? {
+        bail!("На этом роутере установлен только Gofro Core. Выберите профиль Core.");
+    }
+    Ok(())
+}
 
 pub(crate) fn lock_apply(state: &AppState) -> Result<File> {
     lock_apply_path(&state.config_path)
@@ -91,20 +107,27 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn capture(state: &AppState) -> Result<Self> {
-        Ok(Self {
+    pub(crate) fn capture(state: &AppState) -> Result<Option<Self>> {
+        // Core rollback replays the previous profile. A Core-only installation
+        // never owns netifd or /etc/wireguard, even on a failed activation.
+        if core_only()? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
             endpoint: read_optional(Path::new(RELAY_ENDPOINT_PATH))?,
             relay_active: relay_active()?,
             saved_tunnel: read_optional(Path::new(&format!(
                 "/etc/wireguard/{}.conf",
                 state.interface
             )))?,
-            addresses: if service_active(&state.interface)? {
+            // Replaying the previous core profile restores its TUN. Only
+            // netifd-owned interfaces need manual WireGuard address recovery.
+            addresses: if !core_configured()? && service_active(&state.interface)? {
                 Some(tunnel_addresses(&state.interface)?)
             } else {
                 None
             },
-        })
+        }))
     }
 
     // Called under the controller guard after replaying the previous desired mode.
@@ -239,6 +262,13 @@ fn replace_tunnel_addresses(interface: &str, addresses: &[String]) -> Result<()>
 }
 
 pub(crate) fn stop_tunnel(interface: &str) -> Result<()> {
+    if core_configured()? {
+        return stop_core();
+    }
+    if core_only()? {
+        anyhow::ensure!(!service_active(interface)?, "unexpected gt0 interface");
+        return Ok(());
+    }
     set_tunnel(interface, "stop")
 }
 
@@ -251,14 +281,22 @@ pub(crate) fn service_active(interface: &str) -> Result<bool> {
     Ok(Command::new(TUNNEL_COMMAND)
         .args(["status", interface])
         .status()
-        .context("failed to query WireGuard service")?
+        .context("failed to query tunnel interface")?
         .success())
 }
 
 pub(crate) fn start_and_select(state: &AppState, server: &ServerProfile) -> Result<()> {
+    validate_server(server)?;
+    if let Some(client) = &server.core {
+        return start_core(&state.interface, client);
+    }
+    require_wireguard()?;
     // Native UCI is authoritative. Restart/reconcile must not overwrite a
     // configured MTU with the old 1280-byte value after the guard is cleared.
     let mtu = configured_tunnel_mtu(&state.interface)?;
+    if core_configured()? {
+        stop_core()?;
+    }
     let previous_endpoint = read_optional(Path::new(RELAY_ENDPOINT_PATH))?;
     let tunnel_was_active = service_active(&state.interface)?;
     let result = (|| {
@@ -293,6 +331,130 @@ pub(crate) fn start_and_select(state: &AppState, server: &ServerProfile) -> Resu
         ));
     }
     Ok(())
+}
+
+// procd may restart a crashed process, but only the controller under the
+// forwarding guard may select a profile. No extra copy on OpenWrt flash.
+fn core_configured() -> Result<bool> {
+    if !Path::new(CORE_DIR).try_exists()? {
+        return Ok(false);
+    }
+    let meta = fs::symlink_metadata(CORE_DIR)?;
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o777 == 0o700,
+        "unsafe Gofro Core runtime directory"
+    );
+    Ok(Path::new(CORE_PROFILE).try_exists()?)
+}
+
+fn stop_core() -> Result<()> {
+    run(Command::new(SERVICE_COMMAND).args(["stop", CORE_SERVICE]))?;
+    // procd may acknowledge termination while the process still owns gt0.
+    wait_for(|| Ok(!service_active("gt0")?), "Gofro Core shutdown")?;
+    restore_file(Path::new(CORE_PROFILE), None)?;
+    restore_file(Path::new(CORE_STATUS), None)
+}
+
+fn prepare_core_dir() -> Result<bool> {
+    if !Path::new(CORE_DIR).try_exists()? {
+        fs::DirBuilder::new().mode(0o700).create(CORE_DIR)?;
+    }
+    core_configured()
+}
+
+pub(crate) fn probe_core(client: &gofro_core::Client) -> Result<()> {
+    prepare_core_dir()?;
+    let path = Path::new(CORE_DIR).join("probe.json");
+    let profile = serde_json::to_vec(&gofro_core::Profile::Client(client.clone()))?;
+    restore_file(&path, Some(&profile))?;
+    let result = run(Command::new("/usr/bin/gofro-core")
+        .args(["--probe", "--config"])
+        .arg(&path));
+    fs::remove_file(path)?;
+    result.context("не удалось подтвердить подключение к Gofro Core")?;
+    Ok(())
+}
+
+fn start_core(interface: &str, client: &gofro_core::Client) -> Result<()> {
+    anyhow::ensure!(interface == "gt0", "Gofro Core requires gt0");
+    let legacy = !core_only()?;
+    let configured = prepare_core_dir()?;
+    let profile = serde_json::to_vec(&gofro_core::Profile::Client(client.clone()))?;
+    if configured
+        && fs::read(CORE_PROFILE)? == profile
+        && core_status().is_some()
+        && service_active(interface)?
+    {
+        // An interrupted migration can leave the old boot endpoint beside
+        // a working Core process. Keep the live connections, retire the relay.
+        if legacy && (Path::new(RELAY_ENDPOINT_PATH).try_exists()? || relay_active()?) {
+            restore_relay(None)?;
+        }
+        return Ok(());
+    }
+    let candidate = Path::new(CORE_DIR).join("candidate.json");
+    restore_file(&candidate, Some(&profile))?;
+    let result = (|| {
+        run(Command::new("/usr/bin/gofro-core")
+            .args(["--check", "--openwrt", "--config"])
+            .arg(&candidate))?;
+        if configured {
+            stop_core()?;
+        } else if service_active(interface)? {
+            anyhow::ensure!(legacy, "unexpected gt0 interface");
+            set_tunnel(interface, "stop")?;
+            wait_for(|| Ok(!service_active(interface)?), "WireGuard shutdown")?;
+        }
+        if legacy {
+            restore_relay(None)?;
+        }
+        restore_file(Path::new(CORE_STATUS), None)?;
+        fs::rename(&candidate, CORE_PROFILE)?;
+        run(Command::new(SERVICE_COMMAND).args(["start", CORE_SERVICE]))?;
+        // A live TUN is sufficient for boot without WAN; the engine retries
+        // mTLS independently and the UI remains offline until it succeeds.
+        wait_for(
+            || Ok(core_status().is_some() && service_active(interface)?),
+            "Gofro Core startup",
+        )
+    })();
+    let _ = fs::remove_file(candidate);
+    result
+}
+
+fn wait_for(ready: impl FnMut() -> Result<bool>, what: &str) -> Result<()> {
+    wait_until(ready, what, Duration::from_secs(5))
+}
+
+fn wait_until(mut ready: impl FnMut() -> Result<bool>, what: &str, limit: Duration) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        if ready()? {
+            return Ok(());
+        }
+        if start.elapsed() >= limit {
+            bail!("{what} timed out")
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub(crate) fn confirm_core() -> Result<()> {
+    // Include reconnect backoff and the one-second status publication interval.
+    wait_until(
+        || Ok(core_status().is_some_and(|s| s.has_responsive_lane()) && service_active("gt0")?),
+        "Gofro Core authentication",
+        gofro_core::SWITCH_TIMEOUT + Duration::from_secs(2),
+    )
+}
+
+pub(crate) fn core_status() -> Option<gofro_core::Status> {
+    if !core_configured().ok()? {
+        return None;
+    }
+    let status: gofro_core::Status = serde_json::from_slice(&fs::read(CORE_STATUS).ok()?).ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    (now.abs_diff(status.updated) <= 3).then_some(status)
 }
 
 fn configured_tunnel_mtu(interface: &str) -> Result<u16> {

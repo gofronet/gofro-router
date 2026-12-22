@@ -23,9 +23,12 @@ if [ "$1" = reboot ] && [ "$2" = router ]; then
 	exit 0
 fi
 
-[ "$2" = gofro-relay ] || { echo "Unknown service: $2" >&2; exit 2; }
+case "$2" in
+	gofro-core|gofro-relay) ;;
+	*) echo "Unknown service: $2" >&2; exit 2 ;;
+esac
 
 case "$1" in
-	start|stop|restart|status) exec /etc/init.d/gofro-relay "$1" ;;
+	start|stop|restart|status) exec "/etc/init.d/$2" "$1" ;;
 	*) echo "Unknown action: $1" >&2; exit 2 ;;
 esac

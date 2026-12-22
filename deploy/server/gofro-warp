@@ -17,6 +17,7 @@ WGCF=/usr/local/libexec/gofro-wgcf
 WGCF_SHA256=4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8
 WG_INTERFACE=gt0
 WAN_INTERFACE=
+CORE=0
 
 die() { printf 'gofro WARP: %s\n' "$*" >&2; exit 1; }
 valid_interface() { [[ $1 =~ ^[a-zA-Z0-9_.:-]{1,15}$ ]]; }
@@ -150,6 +151,18 @@ prepare() {
   if [[ -e $STATE || -L $STATE ]]; then
     [[ -d $STATE && ! -L $STATE && $(stat -c '%u:%a' "$STATE") == 0:700 ]] || die 'unsafe WARP state directory'
   fi
+  if [[ $CORE == 1 ]]; then
+    local env=/opt/gofro-core/current/environment
+    if [[ $WG_INTERFACE != gt0 ]] || ! protected_file "$env" || ! systemctl is-active --quiet gofro-core.service; then
+      die 'active Gofro Core installation required'
+    fi
+    nft list table inet gofro_core >/dev/null || die 'missing Gofro Core firewall'
+    WAN_INTERFACE=$(sed -n 's/^WAN_INTERFACE=//p' "$env")
+    valid_interface "$WAN_INTERFACE" || die 'invalid Core WAN'
+    temporary=$(mktemp -d)
+    persist_network "$temporary"
+    return
+  fi
   protected_file /etc/gofro/server.nft || die 'managed server firewall is missing or unsafe'
   wan=$(awk -v interface="\"$WG_INTERFACE\"" '$1 == "iifname" && $2 == interface && $3 == "oifname" && $5 == "accept" { gsub(/"/, "", $4); print $4; count++ } END { if (count != 1) exit 1 }' /etc/gofro/server.nft) || die 'cannot identify managed WAN'
   valid_interface "$wan" || die 'invalid managed WAN'
@@ -167,6 +180,11 @@ prepare() {
     die 'could not atomically install WARP source isolation'
   fi
   install -m 600 "$temporary/new" /etc/gofro/server.nft
+  persist_network "$temporary"
+}
+
+persist_network() {
+  local temporary=$1
   install -d -m 700 "$STATE"
   printf 'WG_INTERFACE=%s\nWAN_INTERFACE=%s\n' "$WG_INTERFACE" "$WAN_INTERFACE" > "$temporary/network"
   install -m 600 "$temporary/network" "$STATE/network"
@@ -244,16 +262,17 @@ network_down() {
 }
 
 write_units() {
-  local temporary unit
+  local temporary unit tunnel="wg-quick@$WG_INTERFACE.service"
+  if [[ $CORE == 1 ]]; then tunnel=gofro-core.service; fi
   temporary=$(mktemp -d)
   printf 'nameserver 1.1.1.1\nnameserver 1.0.0.1\n' > "$temporary/resolv.conf"
   cat > "$temporary/gofro-warp-network.service" <<EOF
 [Unit]
 Description=Gofro isolated WARP egress network
-Requires=wg-quick@$WG_INTERFACE.service
-After=wg-quick@$WG_INTERFACE.service
+Requires=$tunnel
+After=$tunnel
 Before=gofro-warp.service
-PartOf=wg-quick@$WG_INTERFACE.service
+PartOf=$tunnel
 [Service]
 Type=oneshot
 RemainAfterExit=yes
@@ -480,10 +499,11 @@ case ${1:-} in
     exit 0 ;;
   render-namespace-firewall) render_namespace_firewall; exit 0 ;;
 esac
-if [[ $EUID != 0 || $# != 2 ]] || ! valid_interface "$2"; then die 'usage: gofro-warp enable|disable|status|connect|disconnect|network-up|network-down INTERFACE (as root)'; fi
+if [[ $EUID != 0 || $# != 2 ]] || ! valid_interface "$2"; then die 'usage: gofro-warp enable|enable-core|disable|status|connect|disconnect|network-up|network-down INTERFACE (as root)'; fi
 WG_INTERFACE=$2
 case $1 in
   enable) enable ;;
+  enable-core) CORE=1; enable ;;
   disable) disable ;;
   status) status ;;
   connect) connect ;;

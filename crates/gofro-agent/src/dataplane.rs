@@ -37,21 +37,29 @@ const FAKE_TARGET_SETS: [(RouteTarget, &str); 4] = [
 pub(crate) struct VpnEgress {
     pub(crate) enabled: bool,
     pub(crate) warp_source: Option<Ipv4Addr>,
+    core: bool,
 }
 
 impl VpnEgress {
     pub(crate) fn from_config(config: &ControllerConfig) -> Self {
-        let warp_source = config
+        let selected = config
             .servers
             .iter()
-            .find(|server| Some(&server.public_key) == config.active_server_key.as_ref())
-            .filter(|server| server.management.is_some())
+            .find(|server| Some(&server.public_key) == config.active_server_key.as_ref());
+        let warp_source = selected
+            .filter(|server| {
+                server
+                    .core
+                    .as_ref()
+                    .map_or_else(|| server.management.is_some(), |c| c.warp)
+            })
             .and_then(|server| server.client_tunnel_address.as_deref())
             .and_then(|address| address.parse::<ipnet::Ipv4Net>().ok())
             .and_then(|network| wireguard_status::warp::source_address(network.addr()));
         Self {
             enabled: config.vpn_enabled,
             warp_source,
+            core: selected.is_some_and(|s| s.core.is_some()),
         }
     }
 
@@ -351,6 +359,7 @@ fn render(
         VpnEgress {
             enabled: vpn_enabled,
             warp_source: None,
+            core: false,
         },
         policy,
         mappings,
@@ -579,17 +588,33 @@ fn render_with_exclusions(
     if egress.enabled {
         // fw4's ingress rt-mtu clamp follows the LAN route rather than the
         // tunnel. Bambu and other clients must not send oversized TCP segments.
+        let mss = if egress.core {
+            gofro_core::MAX_MTU - 40
+        } else {
+            gofro_relay::TCP_MSS
+        };
         writeln!(
             script,
             "add chain inet {TABLE} gofro_mss {{ type filter hook forward priority -149; policy accept; }}"
         )
         .unwrap();
         for (incoming, outgoing) in [(lan.device.as_str(), "gt0"), ("gt0", lan.device.as_str())] {
+            let syn = format!(
+                "add rule inet {TABLE} gofro_mss meta nfproto ipv4 iifname \"{incoming}\" oifname \"{outgoing}\" tcp flags & (syn | rst) == syn"
+            );
+            // Only WARP goes through a second, smaller tunnel on the VPS.
+            // The conntrack mark survives DNAT and is shared by SYN and SYN-ACK.
+            if egress.core && egress.warp_source.is_some() {
+                let cap = gofro_relay::TCP_MSS;
+                writeln!(
+                    script,
+                    "{syn} ct mark & {GOFRO_MARK_MASK} == {WARP_MARK} tcp option maxseg size > {cap} tcp option maxseg size set {cap}"
+                )
+                .unwrap();
+            }
             writeln!(
                 script,
-                "add rule inet {TABLE} gofro_mss meta nfproto ipv4 iifname \"{incoming}\" oifname \"{outgoing}\" tcp flags & (syn | rst) == syn tcp option maxseg size > {} tcp option maxseg size set {}",
-                gofro_relay::TCP_MSS,
-                gofro_relay::TCP_MSS
+                "{syn} tcp option maxseg size > {mss} tcp option maxseg size set {mss}"
             )
             .unwrap();
         }

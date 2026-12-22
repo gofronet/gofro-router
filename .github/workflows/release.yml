@@ -91,6 +91,10 @@ jobs:
           cargo fmt --check
           cargo test --workspace --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables iproute2 wireguard-tools jq ethtool
+          shellcheck deploy/core/*.sh deploy/core/tests/*.sh
+          bash deploy/core/tests/ci.sh
           for file in deploy/openwrt/install.sh \
             deploy/openwrt/root/etc/init.d/* \
             deploy/openwrt/root/etc/hotplug.d/iface/* \
@@ -243,6 +247,9 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target/openwrt
+          # RISC-V musl defaults to a dynamically linked C runtime on some
+          # toolchains. OpenWrt bundles must be self-contained on every ABI.
+          export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
           ARMV5_LIBGCC=$(arm-linux-gnueabi-gcc -print-libgcc-file-name)
           export CARGO_TARGET_ARMV5TE_UNKNOWN_LINUX_MUSLEABI_RUSTFLAGS="-C target-cpu=arm926ej-s -C link-arg=$ARMV5_LIBGCC"
           ARMV7_SOFT_CPU=generic+v7a+thumb2+soft_float+strict_align
@@ -254,11 +261,11 @@ jobs:
             export "$cflags=${!cflags:-} -DBROKEN_CLANG_ATOMICS"
           fi
           cargo zigbuild --locked --release \
-            --target "$TARGET" -p gofro-agent -p gofro-relay
+            --target "$TARGET" -p gofro-agent -p gofro-relay -p gofro-core
           if [[ $TARGET == x86_64-unknown-linux-musl ]]; then
             cargo zigbuild --locked --release --target "$TARGET" -p gofro-server
           fi
-          for binary in gofro-agent gofro-relay; do
+          for binary in gofro-agent gofro-relay gofro-core; do
             path="target/openwrt/$TARGET/release/$binary"
             if readelf -l "$path" | grep -q INTERP; then
               echo "$path has a dynamic interpreter" >&2
@@ -295,7 +302,7 @@ jobs:
             riscv64gc-unknown-linux-musl) runner=qemu-riscv64 cpu=rv64 ;;
             x86_64-unknown-linux-musl) runner='' cpu='' ;;
           esac
-          for binary in gofro-agent gofro-relay; do
+          for binary in gofro-agent gofro-relay gofro-core; do
             path="target/openwrt/$TARGET/release/$binary"
             if [[ -n $runner ]]; then
               "$runner" -cpu "$cpu" "$path" --version
@@ -310,12 +317,17 @@ jobs:
           fingerprint=$("${agent[@]}")
           [[ -n $fingerprint && $("${agent[@]}") == "$fingerprint" ]]
           rm -rf "$security"
+          # A real mTLS exchange also runs the target's CPU-specific crypto.
+          core=("target/openwrt/$TARGET/release/gofro-core")
+          if [[ -n $runner ]]; then core=("$runner" -cpu "$cpu" "${core[@]}"); fi
+          sudo bash deploy/core/tests/target.sh "${core[@]}"
 
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: release-binaries-${{ matrix.target }}
           path: |
             target/openwrt/${{ matrix.target }}/release/gofro-agent
+            target/openwrt/${{ matrix.target }}/release/gofro-core
             target/openwrt/${{ matrix.target }}/release/gofro-relay
           if-no-files-found: error
           retention-days: 7
@@ -394,9 +406,17 @@ jobs:
               install -D -m 644 deploy/server/WGCF.md "$bundle/root/usr/local/share/gofro/WGCF.md"
               install -D -m 755 "$BINARIES/release-server-$rust_target/gofro-server" "$bundle/root/usr/local/bin/gofro-router-server"
               install -D -m 755 "$BINARIES/release-binaries-$rust_target/gofro-relay" "$bundle/root/usr/local/bin/gofro-relay"
+              install -D -m 755 "$BINARIES/release-binaries-$rust_target/gofro-core" "$bundle/root/usr/local/bin/gofro-core"
+              install -D -m 755 deploy/core/firewall.sh "$bundle/root/usr/local/libexec/gofro-core-firewall"
+              install -D -m 644 deploy/core/gofro-core.service "$bundle/root/etc/systemd/system/gofro-core.service"
+              install -D -m 755 deploy/core/install.sh "$bundle/root/usr/local/sbin/gofro-core-install"
+              for file in managed.py profiles.py; do
+                install -D -m 644 "deploy/core/$file" "$bundle/root/usr/local/libexec/gofro-core/$file"
+              done
             else
               cp -R "deploy/$platform/root" "deploy/$platform/defaults" "$bundle/"
               install -D -m 755 "$BINARIES/release-binaries-$rust_target/gofro-agent" "$bundle/root/usr/bin/gofro-agent"
+              install -D -m 755 "$BINARIES/release-binaries-$rust_target/gofro-core" "$bundle/root/usr/bin/gofro-core"
               install -D -m 755 "$BINARIES/release-binaries-$rust_target/gofro-relay" "$bundle/root/usr/bin/gofro-relay"
               install -D -m 644 GEODATA-LICENSES.md "$bundle/root/usr/share/gofro/GEODATA-LICENSES.md"
               install -m 644 "$GEODATA/geosite.dat" "$bundle/root/usr/share/gofro/geosite.dat"
@@ -500,6 +520,12 @@ jobs:
             if [[ $target == x86_64-server-linux-musl ]]; then
               grep -qx root/usr/local/bin/gofro-router-server <<< "$members"
               grep -qx root/usr/local/bin/gofro-relay <<< "$members"
+              grep -qx root/usr/local/bin/gofro-core <<< "$members"
+              grep -qx root/usr/local/sbin/gofro-core-install <<< "$members"
+              grep -qx root/usr/local/libexec/gofro-core/managed.py <<< "$members"
+              grep -qx root/usr/local/libexec/gofro-core/profiles.py <<< "$members"
+              grep -qx root/usr/local/libexec/gofro-core-firewall <<< "$members"
+              grep -qx root/etc/systemd/system/gofro-core.service <<< "$members"
               grep -qx root/usr/local/sbin/gofro-server-install <<< "$members"
               grep -qx root/usr/local/sbin/gofro-managed <<< "$members"
               grep -qx root/usr/local/sbin/gofro-warp <<< "$members"
@@ -507,6 +533,8 @@ jobs:
               grep -qx root/usr/local/share/gofro/WGCF-LICENSE <<< "$members"
             else
               grep -qx root/usr/sbin/gofro-update <<< "$members"
+              grep -qx root/usr/bin/gofro-core <<< "$members"
+              grep -qx root/etc/init.d/gofro-core <<< "$members"
             fi
             [[ $(tar -xOzf "$DIST/$archive" TARGET) == "$target" ]]
           }

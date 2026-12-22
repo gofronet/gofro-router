@@ -15,6 +15,11 @@ state_dir=/etc/gofro; marker=$state_dir/openwrt-owned-v16; state=$state_dir/onbo
 interface="$(uci -q get gofro.main.interface || printf '%s' gt0)"
 [ "$interface" = gt0 ] || die 'Gofro only owns the gt0 interface'
 [ ! -e "$marker" ] || [ "$(cat "$marker")" = "$interface" ] || die 'invalid Gofro ownership marker'
+core_only=0
+if [ -e "$state_dir/core-only" ]; then
+	[ "$(cat "$state_dir/core-only")" = "$interface" ] || die 'invalid Core installation marker'
+	core_only=1
+fi
 [ ! -e "$state_dir/admin-password" ] || die 'an administrator is already configured'
 [ ! -e "$state" ] || [ "$(cat "$state")" = admin ] || die 'finish legacy onboarding manually before setup'
 uci -q get network.gofro_setup >/dev/null && die 'finish legacy setup manually in OpenWrt before continuing'
@@ -25,9 +30,15 @@ uci -q get network.gofro_setup >/dev/null && die 'finish legacy setup manually i
 for name in gofro_vpn gofro_lan_vpn gofro_lan_http gofro_lan_https gofro_lan_dns; do
 	if uci -q get "firewall.$name" >/dev/null && [ ! -s "$marker" ]; then die "firewall.$name already exists"; fi
 done
-if uci -q get "network.$interface" >/dev/null && [ ! -s "$marker" ]; then die "network.$interface already exists"; fi
-[ ! -e /etc/wireguard/client.key ] || [ -s "$marker" ] || die 'existing WireGuard key has no Gofro ownership marker'
-[ ! -e /etc/wireguard/client.pub ] || [ -s "$marker" ] || die 'existing WireGuard public key has no Gofro ownership marker'
+if [ "$core_only" = 1 ]; then
+	if uci -q get "network.$interface" >/dev/null || [ -e /sys/class/net/gt0 ] || [ -e "$state_dir/relay-endpoint" ]; then
+		die 'Core-only installation requires a free gt0 and no relay endpoint'
+	fi
+else
+	if uci -q get "network.$interface" >/dev/null && [ ! -s "$marker" ]; then die "network.$interface already exists"; fi
+	[ ! -e /etc/wireguard/client.key ] || [ -s "$marker" ] || die 'existing WireGuard key has no Gofro ownership marker'
+	[ ! -e /etc/wireguard/client.pub ] || [ -s "$marker" ] || die 'existing WireGuard public key has no Gofro ownership marker'
+fi
 [ ! -e "$state_dir/guard-device" ] || [ -s "$marker" ] || die 'existing boot guard has no Gofro setup ownership marker'
 
 rollback() {
@@ -36,7 +47,7 @@ rollback() {
 	if [ "$status" != 0 ]; then
 		[ -s "$state_dir/guard-device" ] || echo 'warning: boot guard is not persisted; retry setup before relying on reboot protection' >&2
 		/etc/init.d/gofro-agent stop
-		/etc/init.d/gofro-relay stop
+		[ "$core_only" = 1 ] || /etc/init.d/gofro-relay stop
 	fi
 	rmdir "$lock"
 	exit "$status"
@@ -44,25 +55,30 @@ rollback() {
 trap rollback EXIT
 trap 'exit 1' HUP INT TERM
 
-mkdir -p "$state_dir" /etc/wireguard; chmod 700 "$state_dir"; umask 077
+mkdir -p "$state_dir"; chmod 700 "$state_dir"; umask 077
 printf '%s\n' "$interface" > "$marker.new"; mv -f "$marker.new" "$marker"; sync
 /etc/init.d/gofro-guard enable
 snapshot="$(/usr/libexec/gofro/guard prepare)"
 device="$(printf '%s' "$snapshot" | jsonfilter -e '@.device')"; subnet="$(printf '%s' "$snapshot" | jsonfilter -e '@.subnet')"
 /usr/libexec/gofro/mode check "$device" "$subnet"
 address="$(printf '%s' "$snapshot" | jsonfilter -e '@.address')"; zone="$(printf '%s' "$snapshot" | jsonfilter -e '@.zone')"
-mtu="$(/usr/bin/gofro-relay mtu)" || die 'cannot determine relay MTU'
-case "$mtu" in ''|*[!0-9]*) die 'invalid relay MTU' ;; esac
-if [ ! -s /etc/wireguard/client.key ]; then
-	wg genkey > /etc/wireguard/client.key.new; mv -f /etc/wireguard/client.key.new /etc/wireguard/client.key
+if [ "$core_only" = 0 ]; then
+	mkdir -p /etc/wireguard
+	mtu="$(/usr/bin/gofro-relay mtu)" || die 'cannot determine relay MTU'
+	case "$mtu" in ''|*[!0-9]*) die 'invalid relay MTU' ;; esac
+	if [ ! -s /etc/wireguard/client.key ]; then
+		wg genkey > /etc/wireguard/client.key.new; mv -f /etc/wireguard/client.key.new /etc/wireguard/client.key
+	fi
+	wg pubkey < /etc/wireguard/client.key > /etc/wireguard/client.pub.new; mv -f /etc/wireguard/client.pub.new /etc/wireguard/client.pub
+	uci set "network.$interface=interface"; uci set "network.$interface.proto=wireguard"; uci set "network.$interface.private_key=$(cat /etc/wireguard/client.key)"
+	if uci -q get "network.$interface.addresses" >/dev/null; then uci delete "network.$interface.addresses"; fi
+	uci add_list "network.$interface.addresses=10.202.0.2/32"; uci set "network.$interface.listen_port=51821"; uci set "network.$interface.mtu=$mtu"; uci set "network.$interface.auto=0"; uci commit network
 fi
-wg pubkey < /etc/wireguard/client.key > /etc/wireguard/client.pub.new; mv -f /etc/wireguard/client.pub.new /etc/wireguard/client.pub
-uci set "network.$interface=interface"; uci set "network.$interface.proto=wireguard"; uci set "network.$interface.private_key=$(cat /etc/wireguard/client.key)"
-if uci -q get "network.$interface.addresses" >/dev/null; then uci delete "network.$interface.addresses"; fi
-uci add_list "network.$interface.addresses=10.202.0.2/32"; uci set "network.$interface.listen_port=51821"; uci set "network.$interface.mtu=$mtu"; uci set "network.$interface.auto=0"; uci commit network
 uci set firewall.gofro_vpn='zone'; uci set firewall.gofro_vpn.name='gofro_vpn'
 if uci -q get firewall.gofro_vpn.network >/dev/null; then uci delete firewall.gofro_vpn.network; fi
-uci add_list firewall.gofro_vpn.network="$interface"
+[ "$core_only" = 1 ] || uci add_list firewall.gofro_vpn.network="$interface"
+# A userspace TUN is outside netifd. Match its device name even at boot.
+if ! uci -q get firewall.gofro_vpn.device >/dev/null; then uci add_list firewall.gofro_vpn.device="$interface"; fi
 uci set firewall.gofro_vpn.input=REJECT; uci set firewall.gofro_vpn.output=ACCEPT; uci set firewall.gofro_vpn.forward=REJECT; uci set firewall.gofro_vpn.mtu_fix=1; uci set firewall.gofro_vpn.masq=1
 uci set firewall.gofro_lan_vpn='forwarding'; uci set firewall.gofro_lan_vpn.src="$zone"; uci set firewall.gofro_lan_vpn.dest=gofro_vpn
 for rule in http https dns; do case "$rule" in http) proto=tcp; port=8081 ;; https) proto=tcp; port=8443 ;; dns) proto='tcp udp'; port=5353 ;; esac; uci set "firewall.gofro_lan_$rule=rule"; uci set "firewall.gofro_lan_$rule.src=$zone"; uci set "firewall.gofro_lan_$rule.proto=$proto"; uci set "firewall.gofro_lan_$rule.dest_port=$port"; uci set "firewall.gofro_lan_$rule.target=ACCEPT"; done
@@ -79,7 +95,10 @@ printf '%s\n' admin > "$state.new"; chmod 600 "$state.new"; mv -f "$state.new" "
 if [ -n "${GOFRO_INSTALL_VERSION:-}" ]; then
 	printf '%s\n' "$GOFRO_INSTALL_VERSION" > "$state_dir/install-pending.new"; chmod 600 "$state_dir/install-pending.new"; mv -f "$state_dir/install-pending.new" "$state_dir/install-pending"
 fi
-/etc/init.d/firewall reload; /etc/init.d/gofro-relay enable; /etc/init.d/gofro-agent enable; /etc/init.d/gofro-agent restart
+/etc/init.d/firewall reload
+[ "$core_only" = 1 ] || /etc/init.d/gofro-relay enable
+/etc/init.d/gofro-agent enable
+/etc/init.d/gofro-agent restart
 if [ -n "${GOFRO_INSTALL_VERSION:-}" ]; then
 	/etc/init.d/gofro-finalize boot || die 'Gofro did not become healthy'
 fi

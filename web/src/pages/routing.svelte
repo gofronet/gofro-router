@@ -155,7 +155,7 @@
     </div>
     <p>{mode === "all" ? "Правила сохранены, но сейчас не применяются." : defaultTarget === "block" ? "Остальные сайты блокируются." : defaultTarget === "warp" ? "Остальные сайты открываются через VPN → WARP." : defaultTarget === "vpn" ? "Остальные сайты открываются через VPN." : "Остальные сайты открываются без VPN."}</p>
     {#if !status.vpn_enabled}<p>VPN отключён. Правила блокировки могут оставаться активными.</p>{/if}
-    {#if defaultTarget === "warp" || draft.some(rule => rule.enabled && rule.target === "warp")}<p class="notice">VPN → WARP требует включённого VPN и WARP на выбранном управляемом VPS. Настройте WARP в управлении сервером. При его недоступности эти сайты блокируются, без запасного прямого выхода. Режим «Весь интернет» не применяет правила WARP.</p>{/if}
+    {#if defaultTarget === "warp" || draft.some(rule => rule.enabled && rule.target === "warp")}<p class="notice">VPN → WARP требует включённого VPN, настроенного WARP на VPS и разрешения для вашего профиля. При недоступности WARP эти сайты блокируются, без запасного прямого выхода. Режим «Весь интернет» не применяет правила WARP.</p>{/if}
   </section>
 
   <DeviceExclusions />

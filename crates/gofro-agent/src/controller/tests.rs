@@ -336,9 +336,11 @@ pub(super) fn run_external(step: &'static str) -> Option<Result<()>> {
                     assert!(runner.guarded);
                     runner.guarded = false;
                 }
-                "network" | "select-peer" | "policy" | "retire" | "dns-cleanup" => {
+                "network" | "select-peer" | "confirm-core" | "policy" | "retire"
+                | "dns-cleanup" => {
                     assert!(runner.guarded)
                 }
+                "probe-core" => assert!(!runner.guarded),
                 "snapshot" | "sync" => {}
                 _ => panic!("unexpected external operation: {step}"),
             }
@@ -421,8 +423,268 @@ fn server(key: char) -> ServerProfile {
         public_key: format!("{}=", key.to_string().repeat(43)),
         client_tunnel_address: Some("10.202.0.2/32".into()),
         client_private_key: None,
+        core: None,
         management: None,
     }
+}
+
+#[test]
+fn core_probe_fails_before_disrupting_the_current_peer() {
+    if run_in_child() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let state = &fixture.0;
+    let before = fs::read(&state.config_path).unwrap();
+    let key = {
+        let mut config = state.config.lock().unwrap();
+        let other = &mut config.servers[1];
+        other.core = Some(gofro_core::Client {
+            endpoint: "192.0.2.1:443".parse().unwrap(),
+            server_name: "test.example".into(),
+            id: 2,
+            warp: false,
+            identity: gofro_core::Identity {
+                ca: String::new(),
+                certificate: String::new(),
+                private_key: String::new(),
+            },
+        });
+        other.public_key.clone()
+    };
+    RUNNER.with_borrow_mut(|r| r.as_mut().unwrap().failures.push_back("probe-core"));
+    assert!(select_server(state, &key).is_err());
+    RUNNER.with_borrow(|r| assert_eq!(r.as_ref().unwrap().calls, ["probe-core"]));
+    assert_eq!(fs::read(&state.config_path).unwrap(), before);
+    assert_ne!(
+        state.config.lock().unwrap().active_server_key.as_ref(),
+        Some(&key)
+    );
+    assert!(!state.routing_degraded.load(Ordering::Relaxed));
+}
+
+#[test]
+#[ignore = "only via deploy/core/tests/controller.sh in isolated namespaces"]
+fn core_transport_lifecycle() {
+    use crate::{config::parse_server_profile, network};
+    use std::{path::Path, process::Command, time::Duration};
+    assert_eq!(fs::read_to_string("/opt/core-test").unwrap(), "isolated");
+    let mut fixture = Fixture::new();
+    // Exercise the real network, nftables, policy route and guard operations.
+    RUNNER.with_borrow_mut(|r| *r = None);
+    let state = &mut fixture.0;
+    state.mode_command = "/usr/libexec/gofro/mode".into();
+    let old =
+        parse_server_profile("Old".into(), &fs::read_to_string("/opt/wg.conf").unwrap()).unwrap();
+    let profile = fs::read_to_string("/opt/keys/client-2.json").unwrap();
+    let core = parse_server_profile("Core".into(), &profile).unwrap();
+    {
+        let mut config = state.config.lock().unwrap();
+        config.servers = vec![old.clone(), core.clone()];
+        config.active_server_key = Some(old.public_key.clone());
+        config.vpn_enabled = false;
+        save(&state.config_path, &config).unwrap();
+    }
+    let wg = || {
+        Command::new("wg")
+            .args(["show", "gt0", "peers"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let connected = || {
+        for _ in 0..50 {
+            if network::core_status().is_some_and(|s| s.connected == 4) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("no live Core session");
+    };
+    set_mode(state, true).unwrap();
+    assert!(wg());
+    // Fail after WireGuard was stopped, under the forwarding guard.
+    fs::write("/opt/fail-start", "").unwrap();
+    assert!(select_server(state, &core.public_key).is_err());
+    assert!(wg() && !state.routing_degraded.load(Ordering::Relaxed));
+    assert_eq!(
+        crate::config::load(&state.config_path)
+            .unwrap()
+            .active_server_key,
+        Some(old.public_key.clone())
+    );
+    fs::remove_file("/opt/fail-start").unwrap();
+    // A running TUN with no authenticated data lanes must also roll back.
+    fs::write("/opt/fail-connect", "").unwrap();
+    let error = select_server(state, &core.public_key).unwrap_err();
+    assert!(format!("{error:#}").contains("Gofro Core authentication timed out"));
+    assert!(wg() && !state.routing_degraded.load(Ordering::Relaxed));
+    assert!(!Path::new("/tmp/gofro-core/client.json").exists());
+    assert_eq!(
+        crate::config::load(&state.config_path)
+            .unwrap()
+            .active_server_key,
+        Some(old.public_key.clone())
+    );
+    fs::remove_file("/opt/fail-connect").unwrap();
+    // On a slow path the real tunnel can need a second connection attempt.
+    fs::write("/opt/slow-connect", "").unwrap();
+    let start = std::time::Instant::now();
+    select_server(state, &core.public_key).unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(10));
+    fs::remove_file("/opt/slow-connect").unwrap();
+    connected();
+    assert!(!wg() && !Path::new("/etc/gofro/relay-endpoint").exists());
+    assert!(!Path::new("/opt/relay").exists());
+    // A delayed netifd event for the previous WireGuard interface must not
+    // reach the mode helper after Core took over gt0.
+    for event in ["ifdown", "ifup"] {
+        assert!(
+            Command::new("sh")
+                .arg("/opt/hotplug")
+                .env("ACTION", event)
+                .env("INTERFACE", "gt0")
+                .env("GOFRO_NETWORK_COMMAND", "/bin/false")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let pid = fs::read_to_string("/opt/client.pid").unwrap();
+    fs::write("/opt/relay", "").unwrap();
+    fs::write("/etc/gofro/relay-endpoint", "192.0.2.1:8443\n").unwrap();
+    reconcile(state).unwrap();
+    assert_eq!(pid, fs::read_to_string("/opt/client.pid").unwrap());
+    assert!(!Path::new("/opt/relay").exists());
+    assert!(!Path::new("/etc/gofro/relay-endpoint").exists());
+    // At boot a missing uplink must not prevent policy/DNS reconciliation.
+    // The existing saved profile may start offline, then reconnect in place.
+    let nft = |command: &str| {
+        assert!(Command::new("nft").arg(command).status().unwrap().success());
+    };
+    nft("delete table inet slow_start");
+    nft(
+        "add table inet offline; add chain inet offline test { type filter hook output priority filter; policy accept; }; add rule inet offline test oifname lo tcp dport 443 reject with tcp reset",
+    );
+    network::stop_tunnel("gt0").unwrap();
+    reconcile(state).unwrap();
+    assert!(network::service_active("gt0").unwrap());
+    assert_eq!(network::core_status().unwrap().connected, 0);
+    let offline = crate::api::load_status(state).unwrap();
+    assert!(!offline.core_only);
+    assert!(offline.peer.unwrap().latest_handshake.is_none());
+    assert!(!state.routing_degraded.load(Ordering::Relaxed));
+    let pid = fs::read_to_string("/opt/client.pid").unwrap();
+    nft("delete table inet offline");
+    connected();
+    assert_eq!(pid, fs::read_to_string("/opt/client.pid").unwrap());
+    let wrong = profile.replace("vpn.test", "wrong.test");
+    let invalid = parse_server_profile("Wrong".into(), &wrong).unwrap();
+    add_server(state, invalid.clone()).unwrap();
+    assert!(select_server(state, &invalid.public_key).is_err());
+    assert_eq!(pid, fs::read_to_string("/opt/client.pid").unwrap());
+    connected();
+    let mut managed = core.clone();
+    managed.management = Some(crate::model::ManagedServer {
+        host: "127.0.0.1".into(),
+        port: 22,
+        host_key: crate::managed::tests::KEY.into(),
+    });
+    state.config.lock().unwrap().servers[1] = managed.clone();
+    let offer = fs::read_to_string("/opt/keys/client-3.json").unwrap();
+    let guest = fs::read_to_string("/opt/keys/client-4.json").unwrap();
+    assert!(renew_core(state, &managed, &guest).is_err());
+    assert!(renew_core(state, &managed, &offer.replace("vpn.test", "wrong.test")).is_err());
+    assert_eq!(pid, fs::read_to_string("/opt/client.pid").unwrap());
+    renew_core(state, &managed, &offer).unwrap();
+    connected();
+    assert_ne!(pid, fs::read_to_string("/opt/client.pid").unwrap());
+    let saved = crate::config::load(&state.config_path).unwrap();
+    assert_eq!(
+        saved.servers[1].client_tunnel_address.as_deref(),
+        Some("10.202.0.3/32")
+    );
+    assert_eq!(saved.servers[1].public_key, core.public_key);
+    assert!(saved.servers[1].management.is_some());
+    assert!(renew_core(state, &managed, &offer).is_err());
+    assert!(import_server(state, "Guest".into(), guest).is_err());
+    select_server(state, &old.public_key).unwrap();
+    assert!(wg() && Path::new("/opt/relay").exists());
+    assert!(network::core_status().is_none());
+    select_server(state, &core.public_key).unwrap();
+    connected();
+    set_mode(state, false).unwrap();
+    assert!(!network::service_active("gt0").unwrap());
+    assert!(!Path::new("/tmp/gofro-core/client.json").exists());
+    assert!(dataplane::is_installed());
+
+    // Test a fresh Core-only installation without the legacy service, keys
+    // or netifd. All paths are private tmpfs fixtures in controller.sh.
+    fs::write("/etc/gofro/core-only", "gt0\n").unwrap();
+    // A legacy profile in a restored configuration cannot be selected,
+    // including while the VPN is disabled.
+    assert!(select_server(state, &old.public_key).is_err());
+    fs::rename("/etc/wireguard", "/etc/unused-wg").unwrap();
+    fs::rename("/etc/init.d/gofro-relay", "/etc/unused-relay").unwrap();
+    for cmd in ["/opt/ifup", "/opt/ifdown", "/opt/wg"] {
+        fs::write(cmd, "#!/bin/sh\ntouch /opt/legacy-called\nexit 1\n").unwrap();
+    }
+    {
+        let mut config = state.config.lock().unwrap();
+        config.servers.clear();
+        config.active_server_key = None;
+        save(&state.config_path, &config).unwrap();
+    }
+    reconcile(state).unwrap();
+    let fresh = crate::api::load_status(state).unwrap();
+    assert!(fresh.core_only && fresh.servers.is_empty() && fresh.core.is_none());
+    assert!(servers::upsert_server(state, old.clone()).is_err());
+    assert!(add_server(state, old.clone()).is_err());
+    import_server(state, "Core".into(), profile).unwrap();
+    fs::write("/opt/fail-start", "").unwrap();
+    assert!(set_mode(state, true).is_err());
+    assert!(!state.routing_degraded.load(Ordering::Relaxed));
+    fs::remove_file("/opt/fail-start").unwrap();
+    set_mode(state, true).unwrap();
+    connected();
+    let active = crate::api::load_status(state).unwrap();
+    assert!(active.core_only && active.core.unwrap().has_responsive_lane());
+    assert!(active.peer.unwrap().latest_handshake.is_some());
+    let pid = fs::read_to_string("/opt/client.pid").unwrap();
+    // Drop the uplink without FIN/RST. The panel and installation health
+    // check must stop reporting a handshake before the sockets time out.
+    nft(
+        "add table inet stalled; add chain inet stalled test { type filter hook output priority filter; policy accept; }; add rule inet stalled test oifname lo tcp dport 443 drop",
+    );
+    for _ in 0..60 {
+        if network::core_status().is_some_and(|s| s.stalled == 4) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let stalled = crate::api::load_status(state).unwrap();
+    assert!(stalled.tunnel_active && stalled.vpn_enabled);
+    let lanes = stalled.core.unwrap();
+    assert_eq!((lanes.connected, lanes.stalled), (4, 4));
+    assert!(stalled.peer.unwrap().handshake_age_seconds.is_none());
+    nft("delete table inet stalled");
+    network::confirm_core().unwrap();
+    let restored = crate::api::load_status(state).unwrap();
+    assert!(restored.peer.unwrap().latest_handshake.is_some());
+    println!("PASS: Core status withdraws and restores authentication during a one-way outage");
+    reconcile(state).unwrap();
+    assert!(network::start_and_select(state, &old).is_err());
+    assert_eq!(pid, fs::read_to_string("/opt/client.pid").unwrap());
+    connected();
+    set_mode(state, false).unwrap();
+    reconcile(state).unwrap();
+    assert!(!network::service_active("gt0").unwrap());
+    assert!(!Path::new("/opt/legacy-called").exists());
+    assert!(!Path::new("/etc/wireguard").exists());
+    assert!(!Path::new("/etc/gofro/relay-endpoint").exists());
+    assert!(dataplane::is_installed());
+    println!("PASS: Core-only boot, rollback, profile activation, reconcile and shutdown");
 }
 
 fn fixture_routing() -> RoutingConfig {

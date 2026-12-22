@@ -21,6 +21,7 @@
   const busy = $derived(app.busy);
   const serverKey = $derived(typeof route.search.server === "string" ? route.search.server : "");
   const server = $derived(status.servers.find((item) => item.public_key === serverKey));
+  const core = $derived(server?.core && serverKey === status.active_server_key ? status.core : undefined);
   const importedAvailability = $derived(server && !server.managed ? server.public_key === status.active_server_key && app.connected ? "Роутер подключён к этому серверу." : "Роутер не подтверждает подключение к этому импортированному профилю." : "");
   let details = $state<ManagedServerStatus | null>(null);
   let inspection = $state("");
@@ -155,10 +156,10 @@
   function downloadProfile(): void {
     if (!profile) return;
     try {
-      const url = URL.createObjectURL(new Blob([profile.profile], { type: "text/plain;charset=utf-8" }));
+      const url = URL.createObjectURL(new Blob([profile.profile], { type: server?.core ? "application/json" : "text/plain;charset=utf-8" }));
       const link = document.createElement("a");
       link.href = url;
-      link.download = "wg.conf";
+      link.download = server?.core ? "gofro-core.json" : "wg.conf";
       document.body.append(link);
       link.click();
       link.remove();
@@ -202,6 +203,26 @@
 {:else}
   <div class="management"><a class="text-link management-back" href={p("/servers")}>Все серверы</a><div class="section-caption management-heading"><div><h2>{server.name}</h2><p>{server.managed ? "Свой VPS" : "Импортированный профиль"} · <span class="mono">{server.endpoint}</span></p></div><button class="btn" type="button" disabled={busy} onclick={() => editFlow = { kind: "edit", publicKey: server.public_key }}>Настройки</button></div>
     <section class="panel"><div class="panel-head"><h2>Доступность</h2><button class="btn" type="button" disabled={busy || !server.managed} onclick={() => inspect(server.public_key)}>Проверить</button></div><div class="panel-body">{#if inspectedAt}<p class="small muted">Последняя попытка: {inspectedAt.toLocaleString("ru-RU")}</p>{/if}<p class="management-result" role="status">{server.managed ? inspection || (loadingDetails ? "Проверяем сервер…" : "Ещё не проверено") : importedAvailability}</p></div></section>
+    {#if core}
+      <section class="panel">
+        <details class="disclosure">
+          <summary>Gofro Core · Соединений: {core.connected}{#if core.stalled} · Без ответа: {core.stalled}{/if}</summary>
+          <div class="details-content">
+            {#if core.stalled}
+              <p class="small">{core.stalled < core.connected
+                ? "Часть соединений не отвечает дольше 3 секунд. Новые пакеты идут по оставшимся каналам."
+                : "Все соединения ждут ответа дольше 3 секунд. Если связь не восстановится, роутер подключится заново."}</p>
+            {/if}
+            <p class="small">С момента запуска на роутере установлено соединений: {core.sessions}. Отброшено пакетов: {core.dropped}.</p>
+            {#if core.dropped_queue !== undefined}
+              <p class="small">При переполнении очереди: {core.dropped_queue}. Для снижения нагрузки TCP: {core.dropped_early}.</p>
+              <p class="small">При обрыве или отсутствии связи: {core.dropped_offline}. Неподдерживаемые пакеты или неверный адрес: {core.dropped_invalid}.</p>
+              <p class="small muted">Сигналов перегрузки ECN: {core.ecn_marked}. Эти пакеты переданы с отметкой о перегрузке.</p>
+            {/if}
+          </div>
+        </details>
+      </section>
+    {/if}
     {#if server.managed}
       <section class="panel"><div class="panel-head"><h2>Cloudflare WARP</h2><div class="row-actions">{#if details?.warp}<button class="btn" type="button" disabled={busy} onclick={() => { app.clearActionError(); dialogError = ""; warpEnable = true; warpTerms = false; warpDialog = true; }}>{details.warp.enabled ? "Переподключить" : "Включить"}</button>{#if details.warp.enabled}<button class="btn" type="button" disabled={busy} onclick={() => { app.clearActionError(); dialogError = ""; warpEnable = false; warpDialog = true; }}>Отключить</button>{/if}{/if}</div></div><div class="panel-body"><p class="management-result" role="status">{!details ? "Проверьте сервер, чтобы получить состояние WARP." : !details.warp ? "Для WARP требуется обновление серверного пакета Gofro." : details.warp.connected ? "WARP подключён." : details.warp.enabled ? "WARP включён, но подключение не подтверждено. WARP-трафик не выходит напрямую." : details.warp.installed ? "WARP установлен, но отключён." : "WARP не установлен."}</p><p class="small">Только правила «VPN → WARP» используют этот выход. Остальной VPN-трафик и SSH остаются на обычном IP VPS. WARP не гарантирует доступ к конкретным сайтам и не позволяет выбрать страну.</p></div></section>
       <section class="panel"><div class="panel-head"><h2>Доступы друзей {#if activePeers !== null}<span class="count">{activePeers}</span>{/if}</h2><button class="btn primary" type="button" disabled={busy || !details} onclick={() => { peerName = ""; openPeer({ kind: "create" }); }}>Создать доступ</button></div>
@@ -222,7 +243,7 @@
   <Dialog title="Отозвать доступ?" onclose={closePeer} {busy}><p class="dialog-intro">{peer.name} больше не сможет пользоваться этим доступом. Ваше подключение, другие доступы и роутер не изменятся.</p>{#if dialogError || app.actionError}<p class="error" role="alert">{dialogError || app.actionError}</p>{/if}<div class="form-actions"><button class="btn ghost" type="button" disabled={busy} onclick={() => peerFlow = { kind: "edit", peer }}>Отмена</button><button class="btn danger" type="button" disabled={busy} onclick={revokePeer}>Отозвать</button></div></Dialog>
 {:else if peerFlow?.kind === "share"}
   {@const peer = peerFlow.peer}
-  <Dialog title="Поделиться доступом" onclose={closePeer} {busy}><p class="dialog-intro">Конфигурация для {peer.name}.</p>{#if profile}<label class="field">Конфигурация<textarea id="peer-profile" readonly value={profile.profile} spellcheck="false"></textarea></label><p class="small">Импорт у друга: VPN → Добавить → Файл настроек VPN.</p><div class="form-actions peer-share-actions"><button class="btn" type="button" onclick={copyProfile}>Копировать текст</button><button class="btn primary" type="button" onclick={downloadProfile}>Скачать wg.conf</button></div><p class="management-result" role="status">{shareMessage}</p>{:else if busy}<p class="dialog-intro">Получаем конфигурацию доступа…</p>{:else}<p class="error" role="alert">{dialogError || app.actionError || "Конфигурация недоступна."}</p><button class="btn" type="button" onclick={() => openShare(peer)}>Повторить</button>{/if}</Dialog>
+  <Dialog title="Поделиться доступом" onclose={closePeer} {busy}><p class="dialog-intro">Конфигурация для {peer.name}.</p>{#if profile}<label class="field">Конфигурация<textarea id="peer-profile" readonly value={profile.profile} spellcheck="false"></textarea></label><p class="small">Импорт у друга: VPN → Добавить → Файл настроек VPN.</p><div class="form-actions peer-share-actions"><button class="btn" type="button" onclick={copyProfile}>Копировать текст</button><button class="btn primary" type="button" onclick={downloadProfile}>Скачать {server?.core ? "gofro-core.json" : "wg.conf"}</button></div><p class="management-result" role="status">{shareMessage}</p>{:else if busy}<p class="dialog-intro">Получаем конфигурацию доступа…</p>{:else}<p class="error" role="alert">{dialogError || app.actionError || "Конфигурация недоступна."}</p><button class="btn" type="button" onclick={() => openShare(peer)}>Повторить</button>{/if}</Dialog>
 {/if}
 {#if maintenance}<Dialog title={maintenance === "update" ? "Обновить VPN на сервере?" : "Перезапустить VPN на сервере?"} onclose={() => { if (!busy) maintenance = null; }} {busy}><p class="dialog-intro">Подключение прервётся у вас и у всех друзей.</p>{#if dialogError || app.actionError}<p class="error" role="alert">{dialogError || app.actionError}</p>{/if}<div class="form-actions"><button class="btn ghost" type="button" disabled={busy} onclick={() => maintenance = null}>Отмена</button><button class="btn primary" type="button" disabled={busy} onclick={maintain}>{maintenance === "update" ? "Обновить" : "Перезапустить"}</button></div></Dialog>{/if}
 <ServerDialogs bind:flow={editFlow} />

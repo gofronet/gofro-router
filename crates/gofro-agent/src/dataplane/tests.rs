@@ -37,6 +37,7 @@ fn warp_uses_the_existing_vpn_table_but_never_a_direct_or_stale_nat_exit() {
                 VpnEgress {
                     enabled,
                     warp_source: source,
+                    core: false,
                 },
                 &policy,
                 &[],
@@ -117,6 +118,7 @@ fn emit_dns_egress_fixtures() {
                 VpnEgress {
                     enabled,
                     warp_source,
+                    core: false,
                 },
                 &policy,
                 &[],
@@ -140,17 +142,26 @@ fn emit_warp_fixtures() {
     let policy = RoutingPolicy::compile(
         RoutingConfig {
             domain_rules: vec![],
-            ip_rules: vec![],
+            ip_rules: vec![IpRule {
+                name: "WARP".into(),
+                matcher: IpMatch::Cidr {
+                    value: "198.51.100.10/32".into(),
+                },
+                enabled: true,
+                target: RouteTarget::Warp,
+            }],
             default_target: RouteTarget::Vpn,
             ..RoutingConfig::default()
         },
         Arc::new(GeoData::default()),
     )
     .unwrap();
-    for (name, enabled, first_target) in [
-        ("warp", true, RouteTarget::Warp),
-        ("warp-off", false, RouteTarget::Warp),
-        ("warp-before", true, RouteTarget::Vpn),
+    assert!(policy.uses_warp());
+    for (name, enabled, first_target, core) in [
+        ("warp", true, RouteTarget::Warp, false),
+        ("warp-core", true, RouteTarget::Warp, true),
+        ("warp-off", false, RouteTarget::Warp, false),
+        ("warp-before", true, RouteTarget::Vpn, false),
     ] {
         let mappings = [
             FakeMapping {
@@ -177,6 +188,7 @@ fn emit_warp_fixtures() {
                 VpnEgress {
                     enabled,
                     warp_source: Some("10.202.1.2".parse().unwrap()),
+                    core,
                 },
                 &policy,
                 &mappings,
@@ -240,6 +252,7 @@ fn full_exclusions_precede_all_policy_and_dns_redirect_but_preserve_dnat_and_vip
                 VpnEgress {
                     enabled,
                     warp_source: None,
+                    core: false,
                 },
                 &policy,
                 &[mapping],
@@ -751,6 +764,7 @@ fn emit_netns_fixtures() {
                 VpnEgress {
                     enabled: true,
                     warp_source: None,
+                    core: false,
                 },
                 &policy,
                 &mappings,

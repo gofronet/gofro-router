@@ -5,7 +5,7 @@ set -euo pipefail
 [[ $EUID == 0 ]] || { printf 'Requires root in an isolated test environment\n' >&2; exit 1; }
 ROOT="$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd)"
 FIXTURES=${FIXTURES:?Emit dataplane::tests::emit_warp_fixtures first}
-for name in warp warp-off warp-before; do [[ -s $FIXTURES/$name.nft ]]; done
+for name in warp warp-core warp-off warp-before; do [[ -s $FIXTURES/$name.nft ]]; done
 tag="gfw$$"
 c=${tag}c r=${tag}r s=${tag}s w=${tag}w t=${tag}t
 owned=()
@@ -72,7 +72,9 @@ def udp():
 def handle(s, peer):
     with s:
         try:
-            while s.recv(1024): s.sendall(json.dumps(peer[0]).encode())
+            while data := s.recv(1024):
+                reply = s.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG) if data == b"mss" else peer[0]
+                s.sendall(json.dumps(reply).encode())
         except (ConnectionResetError, BrokenPipeError):
             pass  # Policy-transition probes deliberately reset old connections.
 threading.Thread(target=udp, daemon=True).start()
@@ -124,6 +126,24 @@ def check(warp, vpn="203.0.113.1", direct="192.0.2.1"):
             actual = probe(c,ip,protocol)
             assert actual == expected, (protocol,ip,expected,actual)
 check("203.0.113.5")
+
+# The two fake addresses resolve to the same server. Confirm the negotiated
+# sizes in both directions, including the SYN-ACK returning through DNAT.
+run(r,"nft","-f",str(pathlib.Path(fixtures)/"warp-core.nft"))
+check("203.0.113.5")
+run(c, "python3", "-c", '''
+import socket
+for ip, low, high in [("198.18.0.2", 0, 1240), ("198.18.0.3", 1380, 1460)]:
+    with socket.create_connection((ip, 18080), timeout=3) as sock:
+        sock.sendall(b"mss")
+        sock.shutdown(socket.SHUT_WR)
+        with sock.makefile("rb") as stream:
+            peer_mss = int(stream.read())
+        local_mss = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
+        assert low < peer_mss <= high and low < local_mss <= high, (ip, peer_mss, local_mss)
+''')
+run(r,"nft","-f",str(pathlib.Path(fixtures)/"warp.nft"))
+print("PASS: bidirectional Core and WARP MSS on the same destination")
 
 # Both domains point to one real IP; only the WARP fake lease changes egress.
 # Keep an established TCP/UDP socket, and also an unreplied UDP conntrack entry.

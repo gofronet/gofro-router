@@ -3,9 +3,8 @@
 The next release workflow cross-compiles static musl binaries for eight
 supported OpenWrt 25.12 ABIs and one x86_64 VPS target: nine signed bundles,
 nine manifests, nine signatures and two installers (29 release assets total).
-The next signed candidate workspace version is `0.5.28`. The published signed
-v0.5.23 release is the immutable, pinned baseline; changes require a new
-candidate, not modification of its artifact.
+The Core workspace candidate is `0.6.0`. Published artifacts, including the
+pinned v0.5.23 baseline and the v0.5.28 upgrade source, stay immutable.
 
 ## Create a release
 
@@ -13,7 +12,7 @@ candidate, not modification of its artifact.
    `Cargo.toml` and the workspace package versions in `Cargo.lock`.
 2. Run the checks below and squash-merge the pull request into `main`.
 3. Open **Actions -> Release -> Run workflow**, select `main`, and enter the
-   version without the `v` prefix (`0.5.25`). Leave **publish** unchecked
+   version without the `v` prefix (`0.6.0`). Leave **publish** unchecked
    (the default) to build a candidate.
 
 The workflow requires the latest `main` commit and a matching Cargo workspace
@@ -52,7 +51,23 @@ candidate, including per-target DNS egress, fail-closed behavior and unchanged
 local/device-exclusion resolution. This router-only DNS change can use the
 existing native-WARP v0.5.24 VPS; do not label uninstalled v0.5.25 server assets
 as hardware-qualified.
-Verify router and VPS MTU 1379 after installation/update, native UCI MTU after
+For a Core candidate, use a fresh version and verify that both signed bundles
+contain `gofro-core`. Run [the Core tests](deploy/core/README.md), then exercise
+TCP 443 on the actual access link. Use a disposable CA and the temporary
+`--test-listen` / `--test-mib` modes to measure the transport before changing
+routes. Record that result separately from LAN throughput via the installed
+TUN. Verify live client revocation, full packet
+transfer before switching, MTU 1500, procd respawn, WAN loss, DNS, Direct and
+selective WARP. Record throughput, latency, CPU, peak memory and drops on the
+intended hardware with 20 active clients. Keep the compatibility VPS available
+until the operator has also tested switching back.
+On a separate fresh OpenWrt installation, qualify `--install --core-only`
+without `wg` or a WireGuard module. Verify onboarding, Core activation, update,
+interrupted update recovery and boot with no `network.gt0` UCI section, relay
+binary or relay init script. Verify the default compatibility installation
+separately, including switching back to a saved WireGuard profile.
+
+For compatibility profiles, verify router and VPS MTU 1379 after installation/update, native UCI MTU after
 agent restart/server selection, 1350/1351-byte QUIC datagrams and HTTP/3 responses,
 TCP MSS in both VPN directions and prompt IPv4 fallback for unsupported IPv6.
 The release must not introduce QUIC blocking or service-specific DNS IP pinning.

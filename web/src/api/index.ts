@@ -127,8 +127,9 @@ export const api = {
       port: number,
       password: string,
       onStage: (stage: BootstrapStage) => void,
+      coreServerName?: string,
     ): Promise<Status> =>
-      bootstrapStream({ name, host, port, password }, onStage),
+      bootstrapStream({ name, host, port, password, core_server_name: coreServerName }, onStage),
     resetHostPin: (host: string, port: number): Promise<true> =>
       request(hostPinResetSchema, () => http.delete("/servers/host-pin", {
         data: { host, port },

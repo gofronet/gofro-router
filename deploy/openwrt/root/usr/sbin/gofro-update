@@ -148,9 +148,9 @@ detect_platform() {
 [ "$(id -u)" = 0 ] || die 'run as root'
 case "$#:${1:-}" in
 	0:) mode=update ;;
-	1:--install) mode=install; country= ;;
-	2:--install) case "$2" in [A-Z][A-Z]) mode=install; country=$2 ;; *) die 'country must be a two-letter uppercase code' ;; esac ;;
-	*) die 'usage: gofro-update [--install [COUNTRY]]' ;;
+	1:--install) mode=install; setup_arg= ;;
+	2:--install) case "$2" in [A-Z][A-Z]|--core-only) mode=install; setup_arg=$2 ;; *) die 'expected --core-only or a two-letter uppercase country code' ;; esac ;;
+	*) die 'usage: gofro-update [--install [COUNTRY | --core-only]]' ;;
 esac
 if [ -e /etc/gofro/onboarding-state ]; then
 	case "$(cat /etc/gofro/onboarding-state)" in
@@ -232,7 +232,7 @@ rm -f "$TMP/$ARCHIVE"
 [ -x "$TMP/bundle/install.sh" ] || die 'release installer is missing'
 [ "$(cat "$TMP/bundle/VERSION")" = "$version" ] || die 'release version mismatch'
 if [ "$mode" = install ]; then
-	GOFRO_STAGED_BUNDLE="$TMP/bundle" "$TMP/bundle/install.sh" ${country:+"$country"}
+	GOFRO_STAGED_BUNDLE="$TMP/bundle" "$TMP/bundle/install.sh" ${setup_arg:+"$setup_arg"}
 else
 	GOFRO_STAGED_BUNDLE="$TMP/bundle" "$TMP/bundle/install.sh" --update
 fi

@@ -9,6 +9,7 @@
 
     let {
         app,
+        coreOnly,
         running = $bindable(false),
         onadded,
         onclose,
@@ -17,6 +18,7 @@
             RouterState,
             "busy" | "actionError" | "bootstrapServer" | "resetHostPin"
         >;
+        coreOnly: boolean;
         running?: boolean;
         onadded?: () => Promise<void>;
         onclose: () => void;
@@ -24,6 +26,9 @@
 
     let name = $state("");
     let host = $state("");
+    let preferCore = $state(true);
+    const core = $derived(coreOnly || preferCore);
+    let serverName = $state("");
     let port = $state("22");
     let password = $state("");
     let result = $state<"idle" | "failed" | "complete">("idle");
@@ -72,6 +77,12 @@
             error = target.error.issues[0].message;
             return;
         }
+        const dns = serverName.trim().toLowerCase();
+        if (core && (!dns.includes(".") || /^[0-9.]+$/.test(dns) ||
+            dns.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))) {
+            error = "Укажите доменное имя вашего сервера для TLS.";
+            return;
+        }
         error = "";
         attemptedTarget = { host: target.data, port: sshPort };
         running = true;
@@ -85,6 +96,7 @@
                 (stage) => {
                     if (!stages.includes(stage)) stages = [...stages, stage];
                 },
+                core ? dns : undefined,
             );
             result = completed ? "complete" : "failed";
             running = false;
@@ -220,6 +232,17 @@
         </div>
     {/if}
     <form onsubmit={bootstrap}>
+        {#if coreOnly}
+            <p class="dialog-intro">Gofro Core · TLS 1.3</p>
+        {:else}
+            <label class="field">
+                Транспорт
+                <select bind:value={preferCore}>
+                    <option value={true}>Gofro Core · TLS 1.3</option>
+                    <option value={false}>WireGuard · совместимость</option>
+                </select>
+            </label>
+        {/if}
         <label class="field">
             Название
             <input
@@ -229,6 +252,17 @@
                 autocomplete="off"
             />
         </label>
+        {#if core}
+            <label class="field">
+                Доменное имя VPS для TLS
+                <input bind:value={serverName} required maxlength="253"
+                    placeholder="vpn.example.org" autocomplete="off" />
+                <span class="field-help">Нужен отдельный VPS с доступным TCP-портом 443.
+                    Мастер включит пересылку IPv4 и создаст закрытый центр сертификации на VPS.
+                    Для активного VPN роутер раз в сутки проверяет сроки сертификатов по SSH и при необходимости продлевает их.
+                    {#if !coreOnly}Для текущего сервера с WireGuard выберите режим совместимости.{/if}</span>
+            </label>
+        {/if}
         <label class="field">
             Публичный IPv4-адрес VPS
             <input

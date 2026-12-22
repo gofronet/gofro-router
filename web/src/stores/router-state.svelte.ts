@@ -449,12 +449,13 @@ export class RouterState {
     port: number,
     password: string,
     onStage: (stage: BootstrapStage) => void,
+    coreServerName?: string,
   ): Promise<boolean> => {
     const generation = this.generation;
     return this.mutate("bootstrap-server", () =>
       api.servers.bootstrap(name, host, port, password, stage => {
         if (generation === this.generation) onStage(stage);
-      }),
+      }, coreServerName),
     );
   };
 

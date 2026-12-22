@@ -90,8 +90,8 @@
         fileName = file?.name || "Файл не выбран";
         profile = "";
         if (!file) return;
-        if (file.size > 4096) {
-            showError("Файл WireGuard не должен быть больше 4096 байт.");
+        if (file.size > 65536) {
+            showError("Размер профиля не должен превышать 64 КиБ.");
             return;
         }
         try {
@@ -110,12 +110,14 @@
         if (busy) return;
         const trimmedName = name.trim();
         if (!trimmedName || !profile.trim())
-            return showError("Введите название и добавьте WireGuard-профиль.");
+            return showError("Введите название и добавьте профиль VPN.");
+        if (status.core_only && !profile.trimStart().startsWith("{"))
+            return showError("Для этого роутера нужен профиль Gofro Core в формате JSON.");
         if (Array.from(trimmedName).length > 60)
             return showError("Название не должно быть длиннее 60 символов.");
-        if (new TextEncoder().encode(profile).length > 4096)
+        if (new TextEncoder().encode(profile).length > 65536)
             return showError(
-                "WireGuard-профиль не должен быть больше 4096 байт.",
+                "Размер профиля не должен превышать 64 КиБ.",
             );
         error = "";
         if (
@@ -158,8 +160,8 @@
             return showError("Название не должно быть длиннее 60 символов.");
         const next = {
             name: name.trim(),
-            endpoint: server.managed ? server.endpoint : endpoint.trim(),
-            public_key: server.managed ? server.public_key : publicKey.trim(),
+            endpoint: server.managed || server.core ? server.endpoint : endpoint.trim(),
+            public_key: server.managed || server.core ? server.public_key : publicKey.trim(),
             emoji,
         };
         if (!next.endpoint || !next.public_key)
@@ -239,7 +241,7 @@
                 <button
                     class="choice-button"
                     type="button"
-                    disabled={busy ||
+                    disabled={busy || (status.core_only && !item.core) ||
                         (item.public_key === status.active_server_key &&
                             app.connected)}
                     onclick={() =>
@@ -276,7 +278,7 @@
                 onclick={() => (flow = { kind: "import" })}
                 ><Upload size={20} /><span
                     ><strong>Файл настроек VPN</strong><small
-                        >WireGuard (.conf)</small
+                        >Gofro Core (.json){#if !status.core_only} или WireGuard (.conf){/if}</small
                     ></span
                 ></button
             >
@@ -286,7 +288,7 @@
                 onclick={() => (flow = { kind: "vps" })}
                 ><ServerIcon size={20} /><span
                     ><strong>Свой сервер</strong><small
-                        >Настройка через SSH</small
+                        >Настройка Gofro Core{#if !status.core_only} или WireGuard{/if} через SSH</small
                     ></span
                 ></button
             >
@@ -301,12 +303,12 @@
                     /></label
                 >
                 <span class="file-field"
-                    >Файл WireGuard (.conf)<span class="file-upload"
+                    >Профиль клиента (.json{#if !status.core_only} или .conf{/if})<span class="file-upload"
                         ><input
                             id={fileId}
                             type="file"
-                            accept=".conf,text/plain"
-                            aria-label="Выберите файл WireGuard"
+                            accept={status.core_only ? ".json,application/json" : ".json,.conf,application/json,text/plain"}
+                            aria-label="Выберите профиль VPN"
                             onchange={readFile}
                         /><label class="btn file-upload-button" for={fileId}
                             ><Upload size={17} />Выбрать файл</label
@@ -316,9 +318,9 @@
                 <label class="field"
                     >Или вставьте настройки<textarea
                         bind:value={profile}
-                        maxlength="4096"
+                        maxlength="65536"
                         spellcheck="false"
-                        placeholder="[Interface]"></textarea></label
+                        placeholder="Содержимое клиентского профиля"></textarea></label
                 >
                 <p class="notice">
                     Ключи передаются роутеру по защищённому соединению и
@@ -333,6 +335,7 @@
         {:else if flow.kind === "vps"}
             <VpsSetup
                 {app}
+                coreOnly={status.core_only}
                 bind:running={setupRunning}
                 {onadded}
                 onclose={close}
@@ -386,7 +389,7 @@
                                 >{/each}
                         </div>{/each}
                 </fieldset>
-                {#if !server.managed}<label class="field"
+                {#if !server.managed && !server.core}<label class="field"
                         >Endpoint<input
                             bind:value={endpoint}
                             required

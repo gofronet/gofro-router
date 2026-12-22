@@ -1,0 +1,45 @@
+#!/bin/sh /etc/rc.common
+# Started by the controller after the routing guard is in place.
+# shellcheck disable=SC2034,SC3043
+
+USE_PROCD=1
+STOP=10
+
+start_service() {
+	local runtime queues lanes capacity rate cc
+	runtime=/tmp/gofro-core
+	[ ! -L "$runtime" ] && [ "$(stat -c '%u:%a' "$runtime")" = 0:700 ] || exit 1
+	[ -s "$runtime/client.json" ] || exit 1
+	queues=2; lanes=8; capacity=2048
+	if [ "$(uci -q get gofro.main.memory_profile)" = compact ] ||
+		awk '/^MemTotal:/ {exit !($2 < 196608)}' /proc/meminfo; then
+		queues=1; lanes=4; capacity=256
+	else
+		lanes="$(uci -q get gofro.main.core_lanes || echo 8)"
+		case "$lanes" in [1-9]|1[0-6]) ;; *) echo 'invalid core_lanes' >&2; exit 1 ;; esac
+	fi
+	rate="$(uci -q get gofro.main.core_upload_mbps || echo 0)"
+	case "$rate" in ''|*[!0-9]*|???????*) echo 'invalid core_upload_mbps' >&2; exit 1 ;; esac
+	cc="$(uci -q get gofro.main.core_tcp_cc || echo system)"
+	case "$cc" in system|cubic|bbr) ;; *) echo 'invalid core_tcp_cc' >&2; exit 1 ;; esac
+	procd_open_instance
+	procd_set_param command /usr/bin/gofro-core --openwrt --config "$runtime/client.json"
+	procd_append_param command --status "$runtime/status.json" --queues "$queues"
+	procd_append_param command --lanes "$lanes" --queue "$capacity" --offload
+	procd_append_param command --rate-mbps "$rate"
+	if [ "$cc" != system ]; then procd_append_param command --tcp-cc "$cc"; fi
+	procd_set_param respawn 3600 2 0
+	procd_set_param term_timeout 3
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_stopped() {
+	local count
+	count=0
+	while [ -e /sys/class/net/gt0/tun_flags ]; do
+		[ "$count" -lt 5 ] || exit 1
+		sleep 1
+		count=$((count + 1))
+	done
+}

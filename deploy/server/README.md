@@ -3,6 +3,12 @@
 This is development/candidate functionality, not a claim that a published release
 already contains it. Upgrade the router and server together before use.
 
+With [Gofro Core](../core/README.md), only the optional VPS-to-Cloudflare
+hop uses kernel WireGuard. The managed Core installer sets up its own `gt0`
+firewall and `gofro-core.service`. The panel uses `gofro-warp enable-core gt0`
+after terms acceptance. WARP routing and namespace isolation are shared with
+the compatibility deployment. A guest certificate cannot use the WARP subnet.
+
 ## Management
 
 The managed-server panel exposes WARP installation, reconnect, disable and live

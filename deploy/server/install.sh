@@ -122,6 +122,7 @@ case ${1:-} in
   --update) mode=update ;;
   *) die 'usage: install.sh --install|--update' ;;
 esac
+[[ ! -e /opt/gofro-core/current && ! -L /opt/gofro-core/current ]] || die 'Gofro Core is already installed'
 [[ $(< "$SCRIPT_DIR/TARGET") == x86_64-server-linux-musl ]] || die 'release target mismatch'
 [[ -s $SCRIPT_DIR/VERSION && -s $SCRIPT_DIR/update-public.pem ]] || die 'release bundle is incomplete'
 [[ -x $SCRIPT_DIR/root/usr/local/bin/gofro-router-server ]] || die 'server binary is missing'

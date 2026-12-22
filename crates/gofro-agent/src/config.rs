@@ -38,15 +38,30 @@ fn validate_saved_server(server: &ServerProfile) -> Result<()> {
     validate_server_name(&server.name)?;
     validate_emoji(&server.emoji)?;
     validate_endpoint(&server.endpoint)?;
+    if let Some(management) = &server.management {
+        validate_management(management)?;
+    }
+    if let Some(client) = &server.core {
+        client.validate()?;
+        anyhow::ensure!(
+            server.client_private_key.is_none()
+                && server
+                    .management
+                    .as_ref()
+                    .is_none_or(|m| client.warp && m.host == client.endpoint.ip().to_string())
+                && server.client_tunnel_address.as_ref() == Some(&client.address())
+                && server.endpoint == client.endpoint.to_string()
+                && server.public_key == core_id(client)?,
+            "параметры Gofro Core не совпадают с профилем"
+        );
+        return Ok(());
+    }
     validate_wireguard_key(&server.public_key, "public")?;
     if let Some(address) = &server.client_tunnel_address {
         normalize_tunnel_address(address)?;
     }
     if let Some(private_key) = &server.client_private_key {
         validate_wireguard_key(private_key, "private")?;
-    }
-    if let Some(management) = &server.management {
-        validate_management(management)?;
     }
     Ok(())
 }
@@ -127,7 +142,60 @@ fn validate_endpoint(endpoint: &str) -> Result<()> {
     Ok(())
 }
 
+// A CA and DNS name identify the server across certificate and address rotations.
+// The prefix also prevents collisions with legacy WireGuard public keys.
+fn core_id(client: &gofro_core::Client) -> Result<String> {
+    use openssl::{base64, sha, x509::X509};
+
+    let ca = X509::from_pem(client.identity.ca.as_bytes()).context("некорректный CA")?;
+    let mut hash = sha::Sha256::new();
+    hash.update(&ca.to_der()?);
+    hash.update(client.server_name.to_ascii_lowercase().as_bytes());
+    Ok(format!("core:{}", base64::encode_block(&hash.finish())))
+}
+
+fn parse_core(mut name: String, profile: &str) -> Result<ServerProfile> {
+    use openssl::{pkey::PKey, x509::X509};
+
+    anyhow::ensure!(
+        profile.len() <= gofro_core::MAX_PROFILE,
+        "профиль Gofro Core слишком большой"
+    );
+    // Never echo serde's unexpected input values or PEM data into the API.
+    let Ok(gofro_core::Profile::Client(client)) = serde_json::from_str(profile) else {
+        bail!("ожидается клиентский JSON-профиль Gofro Core");
+    };
+    normalize_server_name(&mut name)?;
+    client.validate()?;
+    let identity = &client.identity;
+    let ca = X509::stack_from_pem(identity.ca.as_bytes())?;
+    let leaf = X509::stack_from_pem(identity.certificate.as_bytes())?;
+    let ([ca], [leaf]) = (ca.as_slice(), leaf.as_slice()) else {
+        bail!("ожидается один сертификат клиента и один CA");
+    };
+    let key = PKey::private_key_from_pem_callback(identity.private_key.as_bytes(), |_| Ok(0))?;
+    anyhow::ensure!(
+        leaf.public_key()?.public_eq(&key) && leaf.verify(ca.public_key()?.as_ref())?,
+        "сертификат, ключ и CA не соответствуют друг другу"
+    );
+    let server = ServerProfile {
+        name,
+        emoji: String::new(),
+        endpoint: client.endpoint.to_string(),
+        public_key: core_id(&client)?,
+        client_tunnel_address: Some(client.address()),
+        client_private_key: None,
+        core: Some(client),
+        management: None,
+    };
+    validate_server(&server)?;
+    Ok(server)
+}
+
 pub(crate) fn parse_server_profile(name: String, profile: &str) -> Result<ServerProfile> {
+    if profile.trim_start().starts_with('{') {
+        return parse_core(name, profile);
+    }
     if profile.len() > MAX_PROFILE_SIZE {
         bail!("WireGuard-профиль слишком большой");
     }
@@ -207,6 +275,7 @@ pub(crate) fn parse_server_profile(name: String, profile: &str) -> Result<Server
         public_key: required_profile_value(public_key, "PublicKey")?,
         client_tunnel_address: Some(client_tunnel_address),
         client_private_key: Some(required_profile_value(private_key, "PrivateKey")?),
+        core: None,
         management: None,
     };
     normalize_server_name(&mut server.name)?;
@@ -421,6 +490,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn core_import_binds_identity_and_keeps_credentials_out_of_status() {
+        use crate::{dataplane::VpnEgress, model::ServerStatus};
+        use std::process::{Command, Stdio};
+
+        let root = std::env::temp_dir().join(format!("gofro-enroll-{}", std::process::id()));
+        for args in [
+            vec!["init", "192.0.2.1", "vpn.test"],
+            vec!["add", "4", "--warp"],
+            vec!["add", "5"],
+        ] {
+            assert!(
+                Command::new("python3")
+                    .arg(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../deploy/core/profiles.py"
+                    ))
+                    .arg(&root)
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let read = |file| fs::read_to_string(root.join(file)).unwrap();
+        let mut profile: serde_json::Value = serde_json::from_str(&read("client-4.json")).unwrap();
+        let friend: serde_json::Value = serde_json::from_str(&read("client-5.json")).unwrap();
+        let mut server = parse_server_profile("Home".into(), &profile.to_string()).unwrap();
+        assert!(server.public_key.starts_with("core:"));
+        let status = serde_json::to_string(&ServerStatus::from(&server)).unwrap();
+        assert!(
+            !status.contains("private_key")
+                && !status.contains("BEGIN")
+                && !status.contains("certificate")
+        );
+        assert!(parse_server_profile("Wrong".into(), &read("server.json")).is_err());
+        profile["identity"]["private_key"] = friend["identity"]["private_key"].clone();
+        assert!(parse_server_profile("Wrong".into(), &profile.to_string()).is_err());
+        server.endpoint = "192.0.2.1:8443".into();
+        assert!(validate_server(&server).is_err());
+        server.endpoint = "192.0.2.1:443".into();
+        let mut config = ControllerConfig {
+            vpn_enabled: true,
+            active_server_key: Some(server.public_key.clone()),
+            servers: vec![server],
+            routing: RoutingConfig::default(),
+            auto_update_enabled: false,
+            device_exclusions: vec![],
+        };
+        let path = root.join("controller.json");
+        save(&path, &config).unwrap();
+        assert_eq!(
+            VpnEgress::from_config(&load(&path).unwrap()).warp_source,
+            Some(Ipv4Addr::new(10, 202, 1, 4))
+        );
+        config.servers[0].core.as_mut().unwrap().warp = false;
+        assert!(VpnEgress::from_config(&config).warp_source.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn exclusion_load_deduplicates_and_bounds_unique_macs() {
         let path =
             std::env::temp_dir().join(format!("gofro-exclusions-{}.json", std::process::id()));
@@ -475,6 +606,7 @@ mod tests {
             public_key: "aq2K6tZ6JqYCpNPLseGJPHceMMxxEdkx5AeRm6cEfSE=".into(),
             client_tunnel_address: Some("10.202.0.2/32".into()),
             client_private_key: None,
+            core: None,
             management: None,
         };
         assert!(validate_server(&server).is_ok());
@@ -577,6 +709,7 @@ mod tests {
                 public_key: "aq2K6tZ6JqYCpNPLseGJPHceMMxxEdkx5AeRm6cEfSE=".into(),
                 client_tunnel_address: Some("10.202.0.2/32".into()),
                 client_private_key: Some("4E64fyqMJsXY6YaAp8M3qM7r6Xj6YjAfuPeWbdMvIHE=".into()),
+                core: None,
                 management: None,
             }],
             routing: RoutingConfig::default(),

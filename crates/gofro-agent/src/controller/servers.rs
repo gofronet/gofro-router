@@ -13,9 +13,67 @@ pub(crate) fn import_server(state: &AppState, name: String, profile: String) -> 
     upsert_server(state, server)
 }
 
+// Only the pinned management connection can stage a new owner credential.
+// The old one stays valid until the caller acknowledges the durable save.
+pub(crate) fn renew_core(state: &AppState, previous: &ServerProfile, profile: &str) -> Result<()> {
+    let next = parse_server_profile(previous.name.clone(), profile)?;
+    let client = next.core.context("expected a Core renewal")?;
+    let old = previous.core.as_ref().context("missing Core owner")?;
+    anyhow::ensure!(
+        previous.management.is_some()
+            && old.warp
+            && client.warp
+            && previous.public_key == next.public_key
+            && old.endpoint == client.endpoint
+            && old.server_name == client.server_name
+            && old.identity.ca == client.identity.ca
+            && old.id != client.id,
+        "renewal changed server identity, endpoint or permissions"
+    );
+    update_config(state, |config| {
+        let current = config
+            .servers
+            .iter_mut()
+            .find(|s| s.public_key == next.public_key)
+            .context("server removed during renewal")?;
+        anyhow::ensure!(
+            current.management.is_some()
+                && current
+                    .core
+                    .as_ref()
+                    .is_some_and(|c| c.identity == old.identity && c.endpoint == old.endpoint),
+            "owner profile changed during renewal"
+        );
+        let live =
+            config.vpn_enabled && config.active_server_key.as_ref() == Some(&next.public_key);
+        if !live {
+            crate::network::probe_core(&client)?;
+        }
+        current.client_tunnel_address = Some(client.address());
+        current.core = Some(client);
+        validate_server(current)?;
+        Ok(if live {
+            Change::Network
+        } else {
+            Change::Config
+        })
+    })
+}
+
 pub(crate) fn upsert_server(state: &AppState, server: ServerProfile) -> Result<()> {
     validate_server(&server)?;
+    if server.core.is_none() {
+        crate::network::require_wireguard()?;
+    }
     update_config(state, |config| {
+        if server.core.is_some()
+            && config
+                .servers
+                .iter()
+                .any(|old| old.public_key == server.public_key && old.management.is_some())
+        {
+            bail!("импорт профиля не может заменить доступ владельца Gofro Core");
+        }
         if let Some((next, reconnect)) = replace_imported_server(config, &server) {
             *config = next;
             Ok(if reconnect {
@@ -53,6 +111,9 @@ fn replace_imported_server(
 
 pub(crate) fn add_server(state: &AppState, server: ServerProfile) -> Result<()> {
     validate_server(&server)?;
+    if server.core.is_none() {
+        crate::network::require_wireguard()?;
+    }
     update_config(state, |config| insert_server(config, server))
 }
 
@@ -86,10 +147,10 @@ pub(crate) fn update_server(state: &AppState, mut update: ServerUpdate) -> Resul
             .position(|server| server.public_key == update.previous_public_key)
             .context("сервер не найден")?;
         let mut server = config.servers[index].clone();
-        if server.management.is_some()
+        if (server.management.is_some() || server.core.is_some())
             && (server.endpoint != update.endpoint || server.public_key != update.public_key)
         {
-            bail!("нельзя изменить endpoint или public key управляемого сервера");
+            bail!("для смены адреса или ключа требуется новый профиль");
         }
         server.name = update.name;
         server.endpoint = update.endpoint;
@@ -128,13 +189,15 @@ pub(crate) fn select_server(state: &AppState, public_key: &str) -> Result<()> {
             .servers
             .iter()
             .find(|server| server.public_key == public_key)
-            .context("сервер не найден")?
-            .clone();
+            .context("сервер не найден")?;
+        if server.core.is_none() {
+            crate::network::require_wireguard()?;
+        }
         if config.active_server_key.as_deref() == Some(public_key) {
             return Ok(Change::Config);
         }
 
-        config.active_server_key = Some(server.public_key);
+        config.active_server_key = Some(server.public_key.clone());
         Ok(if config.vpn_enabled {
             Change::Network
         } else {
@@ -185,6 +248,7 @@ mod tests {
             public_key: "server-key".into(),
             client_tunnel_address: Some("10.202.0.2/32".into()),
             client_private_key: Some("old-private".into()),
+            core: None,
             management: Some(ManagedServer {
                 host: "203.0.113.10".into(),
                 port: 22,
@@ -206,6 +270,7 @@ mod tests {
             public_key: "server-key".into(),
             client_tunnel_address: Some("10.202.0.5/32".into()),
             client_private_key: Some("new-private".into()),
+            core: None,
             management: None,
         };
 

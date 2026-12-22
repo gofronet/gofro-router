@@ -296,6 +296,14 @@ fn bootstrap_result(status: ExitStatus, stderr: &str) -> Result<()> {
     if status.code() == Some(40) {
         bail!(UPGRADE_REQUIRED);
     }
+    if status.code() == Some(42) {
+        bail!("На VPS уже настроен другой транспорт или адрес. Существующая установка сохранена.");
+    }
+    if status.code() == Some(43) {
+        bail!(
+            "Не удалось запустить Gofro Core. Проверьте подписанный релиз, TUN и доступность TCP-порта 443 на VPS."
+        );
+    }
     if status.code() == Some(41) {
         bail!(
             "Gofro is installed but the VPS is not ready: check its saved WireGuard configuration and VPN services. Existing peers were retained; no reinstall was attempted for a compatible server."
@@ -741,6 +749,7 @@ mod tests {
             "2606:4700:4700::1111".into(),
             22,
             "password".into(),
+            None,
             &mut |stage| stages.push(stage),
         )
         .unwrap_err();

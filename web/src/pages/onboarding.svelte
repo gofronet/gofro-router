@@ -56,7 +56,7 @@
                             <Upload size={20} />
                             <span>
                                 <strong>Импортировать настройки</strong>
-                                <small>Файл WireGuard (.conf)</small>
+                                <small>Gofro Core (.json){#if !app.status.core_only} или WireGuard (.conf){/if}</small>
                             </span>
                             <ChevronRight size={20} />
                         </button>

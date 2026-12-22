@@ -138,7 +138,7 @@ export async function readBootstrapStream(
 }
 
 export async function bootstrapStream(
-  input: { name: string; host: string; port: number; password: string },
+  input: { name: string; host: string; port: number; password: string; core_server_name?: string },
   onStage: (stage: BootstrapStage) => void,
   observationTimeoutMs = 30 * 60_000,
 ): Promise<Status> {

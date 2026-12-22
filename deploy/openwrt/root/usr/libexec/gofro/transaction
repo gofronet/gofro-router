@@ -90,9 +90,15 @@ snapshot() {
 	panel_section > "$tmp/panel-section" || return 1
 	printf '%s\n' "${GOFRO_INTERFACE:-gt0}" > "$tmp/interface"
 	printf '%s\n' "${GOFRO_LEGACY_DNS:-0}" > "$tmp/legacy-dns"
-	save_option "network.${GOFRO_INTERFACE:-gt0}.mtu" "$tmp/network-mtu"
+	if [ -e "$state_dir/core-only" ]; then
+		# Core owns a TUN device, never a netifd section or pending network edits.
+		: > "$tmp/core-only"
+	else
+		save_option "network.${GOFRO_INTERFACE:-gt0}.mtu" "$tmp/network-mtu"
+	fi
 	save_option firewall.gofro_vpn.mtu_fix "$tmp/firewall-mtu-fix"
 	save_option firewall.gofro_vpn.masq "$tmp/firewall-masq"
+	save_option firewall.gofro_vpn.device "$tmp/firewall-device"
 	if [ "${GOFRO_LEGACY_DNS:-0}" = 1 ]; then
 		uci export dhcp > "$tmp/dhcp" || return 1
 		# Keep the original list order, quoting and option/list types, not the whole package.
@@ -148,9 +154,14 @@ restore() {
 			/etc/init.d/dnsmasq reload || return 1
 		fi
 	fi
-	restore_option "network.$interface.mtu" "$dir/network-mtu" || return 1
+	if [ ! -e "$dir/core-only" ]; then
+		restore_option "network.$interface.mtu" "$dir/network-mtu" || return 1
+	fi
 	restore_option firewall.gofro_vpn.mtu_fix "$dir/firewall-mtu-fix" || return 1
 	restore_option firewall.gofro_vpn.masq "$dir/firewall-masq" || return 1
+	if [ -f "$dir/firewall-device.present" ] && [ "$(cat "$dir/firewall-device.present")" = 0 ]; then
+		restore_option firewall.gofro_vpn.device "$dir/firewall-device" || return 1
+	fi
 	if [ "$legacy_dns" = 1 ]; then
 		[ -f "$dir/dns-restore" ] || return 1
 		for option in server address noresolv localuse; do
@@ -161,7 +172,8 @@ restore() {
 		uci batch < "$dir/dns-restore" || return 1
 		uci commit dhcp || return 1
 	fi
-	uci commit network || return 1; uci commit firewall || return 1
+	[ -e "$dir/core-only" ] || uci commit network || return 1
+	uci commit firewall || return 1
 	for file in tls-cert.pem tls-key.pem routing-legacy.json; do
 		if [ -e "$dir/$file.absent" ]; then rm -f "$state_dir/$file"; else cp -p "$dir/$file" "$state_dir/$file" || return 1; fi
 	done

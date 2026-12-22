@@ -39,14 +39,19 @@
           <ServerMarker emoji={server.emoji} />
           <div class="row-main">
             <h3><a class="server-detail-link" href={serverManagementPath(server.public_key)}>{server.name}<ChevronRight class="icon" /></a></h3>
-            <p>{#if server.managed}Свой VPS · {/if}<span class="mono">{server.endpoint}</span></p>
+            <p>{#if server.core}Gofro Core · {:else if server.managed}Свой VPS · {/if}<span class="mono">{server.endpoint}</span></p>
+            {#if selected && server.core && status.core}
+              <p>Соединений: {status.core.connected}{#if status.core.stalled} · Без ответа: {status.core.stalled}{/if} · Отброшено пакетов: {status.core.dropped}</p>
+            {:else if status.core_only && !server.core}
+              <p>На этом роутере доступен только Gofro Core.</p>
+            {/if}
           </div>
           <div class="row-actions">
             {#if selected && status.vpn_enabled}
               <span class:connected class:disconnected={!connected} class="tag server-status"><span class="dot" aria-hidden="true"></span>{connected ? "Подключён" : "Подключаемся"}</span>
               <button class="icon-btn" type="button" disabled={busy} aria-label="Отключить VPN" onclick={() => flow = { kind: "disconnect" }}><Power size={19} /></button>
             {:else}
-              <span class="tag server-status disconnected"><i class="dot"></i>Отключён</span><button class="icon-btn" type="button" disabled={busy} aria-label={`Подключить ${server.name}`} onclick={() => openConnect(server.public_key)}><Power size={19} /></button>
+              <span class="tag server-status disconnected"><i class="dot"></i>Отключён</span><button class="icon-btn" type="button" disabled={busy || (status.core_only && !server.core)} aria-label={`Подключить ${server.name}`} onclick={() => openConnect(server.public_key)}><Power size={19} /></button>
             {/if}
             <button class="icon-btn" type="button" disabled={busy} aria-label={`Настройки ${server.name}`} onclick={() => flow = { kind: "edit", publicKey: server.public_key }}><MoreHorizontal size={19} /></button>
           </div>
