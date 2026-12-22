@@ -65,6 +65,7 @@ on the VPS. Confirm MASQUE, route and DNS isolation, selected TCP and UDP over
 Cloudflare, ordinary VPN and Direct egress, loss of WARP without fallback,
 reconnection, Core restart and cold boot. A simulated Cloudflare device only
 checks the policy. Keep the prior Latest until the hardware tests pass.
+
 ### Publish after qualification
 
 Dispatch the same version from the same latest `main` commit with **publish**

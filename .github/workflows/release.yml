@@ -579,6 +579,8 @@ jobs:
             [[ $STATE == true ]] || { echo 'published release already exists' >&2; exit 1; }
             gh release delete "$TAG" --yes
           fi
+          notes=(--generate-notes)
+          if [[ -s "docs/$TAG.md" ]]; then notes=(--notes-file "docs/$TAG.md"); fi
           gh release create "$TAG" "${ASSETS[@]}" --verify-tag --draft \
-            --generate-notes --title "Gofro Router $TAG"
+            "${notes[@]}" --title "Gofro Router $TAG"
           gh release edit "$TAG" --draft=false

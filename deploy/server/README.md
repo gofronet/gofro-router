@@ -40,6 +40,11 @@ WARP нужен только для правил **VPN → WARP**. В панел
 Клиент регистрируется при первом запуске. Gofro выбирает MASQUE и режим
 `tunnel_only`. Страну и IP-адрес выхода выбирает Cloudflare.
 
+На минимальном образе Ubuntu проверьте `apt-cache policy gnupg2`: пакету
+Cloudflare нужен `gnupg2` из компонента `universe`. Если у пакета нет кандидата
+на установку, включите `universe` в источниках Ubuntu и выполните `apt-get update`
+до включения WARP.
+
 Скрипт содержит контрольные суммы версии `2026.9.3927.0` для Ubuntu
 `jammy`, `noble`, `resolute` и Debian `bookworm`, `trixie`. Наличие пакета в
 репозитории не гарантирует работу на конкретном VPS. Нужен доступ к Cloudflare
