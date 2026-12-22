@@ -10,6 +10,9 @@ helpers=$dir/../openwrt/root/usr/libexec/gofro
 mount -t tmpfs -o mode=755 tmpfs /opt
 cp "${AGENT_TEST:?set AGENT_TEST to the gofro-agent unit test executable}" /opt/agent-test
 cp "$(command -v wg)" /opt/wg
+# Ubuntu's /usr/bin/awk points through /etc/alternatives, hidden by the
+# disposable /etc mounted below. Keep the runner's actual awk for the helpers.
+cp -L "$(command -v awk)" /opt/awk
 cp "${CORE_BIN:-"$dir/../../target/release/gofro-core"}" /opt/gofro-core
 cp -R "$helpers" /opt/helpers
 cp "$dir/../openwrt/root/etc/hotplug.d/iface/90-gofro-route" /opt/hotplug
