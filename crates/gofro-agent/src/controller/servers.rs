@@ -62,7 +62,9 @@ pub(crate) fn renew_core(state: &AppState, previous: &ServerProfile, profile: &s
 
 pub(crate) fn upsert_server(state: &AppState, server: ServerProfile) -> Result<()> {
     validate_server(&server)?;
-    if server.core.is_none() {
+    if server.core.is_some() {
+        crate::resources::require_core_memory()?;
+    } else {
         crate::network::require_wireguard()?;
     }
     update_config(state, |config| {

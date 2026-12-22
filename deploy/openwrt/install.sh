@@ -446,6 +446,8 @@ fi
 if [ "$core_only" = 0 ]; then
 	[ "$(binary_version "$ROOTFS/usr/bin/gofro-relay")" = "$VERSION" ] || die 'gofro-relay version mismatch'
 	[ -f "$ROOTFS/etc/init.d/gofro-relay" ] || die 'bundle is missing etc/init.d/gofro-relay'
+elif [ "$mode" = install ] && [ "$MEMORY_KIB" -lt 81920 ]; then
+	die 'Gofro Core requires at least 80 MiB RAM visible to OpenWrt'
 elif [ ! -s "$PENDING" ]; then
 	if uci -q get network.gt0 >/dev/null || [ -e /etc/gofro/relay-endpoint ]; then
 		die 'Core-only installation conflicts with an existing gt0 network or relay endpoint'

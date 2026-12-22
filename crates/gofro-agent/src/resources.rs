@@ -1,4 +1,28 @@
+use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
+
+fn total_kib(meminfo: &str) -> Option<usize> {
+    let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+    let mut fields = line.split_whitespace().skip(1);
+    let total = fields.next()?.parse().ok()?;
+    (fields.next()? == "kB").then_some(total)
+}
+
+fn check_core_memory(meminfo: &str) -> Result<()> {
+    // The new client and nft's full policy transaction coexist during a switch.
+    // Refuse before disturbing the active peer or installing a forwarding guard.
+    let total = total_kib(meminfo).context("Не удалось определить объём памяти роутера")?;
+    ensure!(
+        total >= 80 * 1024,
+        "Для Gofro Core нужно не менее 80 МиБ памяти, видимой OpenWrt. Доступно: {} МиБ.",
+        total / 1024
+    );
+    Ok(())
+}
+
+pub(crate) fn require_core_memory() -> Result<()> {
+    check_core_memory(&std::fs::read_to_string("/proc/meminfo")?)
+}
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 pub(crate) enum MemoryProfile {
@@ -63,14 +87,7 @@ impl MemoryProfile {
     pub(crate) fn resolve(self) -> ResourceLimits {
         let total = std::fs::read_to_string("/proc/meminfo")
             .ok()
-            .and_then(|info| {
-                info.lines().find_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    (fields.next()? == "MemTotal:")
-                        .then(|| fields.next()?.parse().ok())
-                        .flatten()
-                })
-            });
+            .and_then(|info| total_kib(&info));
         self.for_memory(total)
     }
 
@@ -88,6 +105,22 @@ impl MemoryProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_admission_uses_visible_ram_even_with_a_manual_memory_profile() {
+        for info in [
+            "MemTotal: 49152 kB",
+            "MemTotal: 74992 kB",
+            "MemTotal: 81919 kB",
+            "MemAvailable: 81920 kB",
+            "MemTotal: unknown kB",
+            "MemTotal: 81920 B",
+        ] {
+            assert!(check_core_memory(info).is_err(), "{info}");
+        }
+        check_core_memory("MemTotal:       81920 kB\nMemFree: 25000 kB\n").unwrap();
+        check_core_memory("MemTotal: 107760 kB\n").unwrap();
+    }
 
     #[test]
     fn automatic_profile_covers_reserved_memory_and_explicit_overrides() {

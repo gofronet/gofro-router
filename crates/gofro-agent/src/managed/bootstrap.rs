@@ -44,6 +44,7 @@ pub(crate) fn bootstrap(
     validate_target(&host, port)?;
     if let Some(dns) = &core_server_name {
         gofro_core::validate_dns_name(dns)?;
+        crate::resources::require_core_memory()?;
     } else {
         // Reject an unsupported installation before modifying the remote VPS.
         crate::network::require_wireguard()?;

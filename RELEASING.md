@@ -61,11 +61,14 @@ transfer before switching, MTU 1500, procd respawn, WAN loss, DNS, Direct and
 selective WARP. Record throughput, latency, CPU, peak memory and drops on the
 intended hardware with 20 active clients. Keep the compatibility VPS available
 until the operator has also tested switching back.
-On a separate fresh OpenWrt installation, qualify `--install --core-only`
+On a separate fresh OpenWrt installation with at least 80 MiB `MemTotal`, qualify `--install --core-only`
 without `wg` or a WireGuard module. Verify onboarding, Core activation, update,
 interrupted update recovery and boot with no `network.gt0` UCI section, relay
 binary or relay init script. Verify the default compatibility installation
 separately, including switching back to a saved WireGuard profile.
+Below 80 MiB visible RAM, verify that Core-only setup refuses before package
+changes and that the Core wizard and profile import leave the current network
+and VPS intact. Exercise WireGuard separately on the 64 MiB device.
 
 For compatibility profiles, verify router and VPS MTU 1379 after installation/update, native UCI MTU after
 agent restart/server selection, 1350/1351-byte QUIC datagrams and HTTP/3 responses,

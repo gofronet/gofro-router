@@ -222,7 +222,18 @@ core_only_check() {
 	done
 	if grep -Eq '^wg:|^apk:.*(kmod-wireguard|wireguard-tools)|^gofro-relay:|^uci:commit network$' "$FS/commands"; then exit 1; fi
 }
+fresh low-memory-core-only
+printf 'MemTotal: 81919 kB\n' > "$FS/proc/meminfo"
+fails sh "$FS/bundle/root/usr/sbin/gofro-update" --install --core-only
+grep -Fq 'Core requires at least 80 MiB' "$FS/output"
+fails sh "$FS/bundle/install.sh" --core-only
+grep -Fq 'Core requires at least 80 MiB' "$FS/output"
+[ ! -e "$FS/etc/gofro/core-only" ]
+[ ! -e "$FS/usr/lib/gofro/current" ]
+if grep -Eq '^apk:|^uci:commit |^uclient-fetch:' "$FS/commands"; then exit 1; fi
+printf 'PASS both Core-only installers refuse insufficient visible RAM before package or network changes\n'
 fresh core-only-bootstrap
+printf 'MemTotal: 81920 kB\n' > "$FS/proc/meminfo"
 GOFRO_RELEASE_URL=https://fixture.invalid sh "$FS/bundle/root/usr/sbin/gofro-update" --install --core-only > "$FS/output" 2>&1
 grep -Eq '^apk:add .*kmod-tun' "$FS/commands"
 core_only_check
