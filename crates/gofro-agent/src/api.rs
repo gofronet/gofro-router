@@ -17,7 +17,6 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tracing::error;
-use wireguard_status::wireguard_peers;
 
 use crate::{
     AppState, auth, controller, dataplane,
@@ -240,7 +239,7 @@ async fn health(State(state): State<AppState>) -> Result<Health, ApiError> {
         vpn_enabled: status.vpn_enabled,
         tunnel_active: status.tunnel_active,
         core_active: status.core.is_some(),
-        handshake_age_seconds: status.peer.and_then(|peer| peer.handshake_age_seconds),
+        handshake_age_seconds: status.authenticated_age_seconds,
     })
 }
 
@@ -415,36 +414,13 @@ pub(crate) fn load_status(state: &AppState) -> Result<AgentStatus> {
         .map_err(|_| anyhow!("configuration lock poisoned"))?
         .clone();
     let tunnel_active = service_active(&state.interface)?;
-    let core_only = crate::network::core_only()?;
-    let selected = config
-        .servers
-        .iter()
-        .find(|s| Some(&s.public_key) == config.active_server_key.as_ref());
-    let mut core = None;
-    let peer = if let Some(server) = selected.filter(|s| s.core.is_some()) {
-        if tunnel_active && config.vpn_enabled {
-            core = crate::network::core_status();
-        }
-        core.as_ref().map(|status| {
-            let authenticated = status
-                .has_responsive_lane()
-                .then_some(status.last_authenticated);
-            wireguard_status::PeerStatus {
-                public_key: server.public_key.clone(),
-                endpoint: Some(server.endpoint.clone()),
-                allowed_ips: vec!["0.0.0.0/0".into()],
-                latest_handshake: authenticated,
-                handshake_age_seconds: authenticated.map(|ts| status.updated.saturating_sub(ts)),
-                rx_bytes: status.rx_bytes,
-                tx_bytes: status.tx_bytes,
-                persistent_keepalive: None,
-            }
-        })
-    } else if tunnel_active && !core_only {
-        wireguard_peers(&state.interface)?.into_iter().next()
-    } else {
-        None
-    };
+    let core = (tunnel_active && config.vpn_enabled)
+        .then(crate::network::core_status)
+        .flatten();
+    let authenticated_age_seconds = core
+        .as_ref()
+        .filter(|s| s.has_responsive_lane())
+        .map(|s| s.updated.saturating_sub(s.last_authenticated));
     let (stats, history) = state
         .stats
         .lock()
@@ -457,11 +433,10 @@ pub(crate) fn load_status(state: &AppState) -> Result<AgentStatus> {
         update: update_status(config.auto_update_enabled),
         vpn_enabled: config.vpn_enabled,
         tunnel_active,
-        core_only,
         interface: state.interface.clone(),
         active_server_key: config.active_server_key,
         servers: config.servers.iter().map(ServerStatus::from).collect(),
-        peer,
+        authenticated_age_seconds,
         core,
         stats,
         history,

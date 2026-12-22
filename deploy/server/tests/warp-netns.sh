@@ -5,7 +5,7 @@ set -euo pipefail
 [[ $EUID == 0 ]] || { printf 'Requires root in an isolated test environment\n' >&2; exit 1; }
 ROOT="$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd)"
 FIXTURES=${FIXTURES:?Emit dataplane::tests::emit_warp_fixtures first}
-for name in warp warp-core warp-off warp-before; do [[ -s $FIXTURES/$name.nft ]]; done
+for name in warp warp-off warp-before; do [[ -s $FIXTURES/$name.nft ]]; done
 tag="gfw$$"
 c=${tag}c r=${tag}r s=${tag}s w=${tag}w t=${tag}t
 owned=()
@@ -45,14 +45,14 @@ ip -n "$r" rule add pref 81 fwmark 0x20000/0x30000 lookup 100
 ip -n "$r" route add unreachable default table 100 metric 32767
 ip -n "$r" route add default via 10.202.0.1 dev gt0 table 100 metric 10
 ip -n "$s" route add default via 203.0.113.2
-# The fake WireGuard link is Ethernet and needs a next-hop; real WireGuard is L3.
+# A veth pair simulates the server TUN in this test.
 ip -n "$s" route add 10.202.1.0/24 via 10.202.0.2 dev gt0
 ip -n "$s" rule add pref 10900 from 10.202.1.0/24 iif gt0 lookup 10900
 ip -n "$s" route add unreachable default table 10900 metric 32767
 ip -n "$s" route add default via 169.254.203.2 table 10900 metric 10
 ip -n "$w" route add 10.202.1.0/24 via 169.254.203.1
 ip -n "$w" route add default via 203.0.113.6 dev CloudflareWARP
-bash "$ROOT/deploy/server/gofro-warp" render-firewall gt0 wan0 | ip netns exec "$s" nft -f -
+sh "$ROOT/deploy/core/firewall.sh" --render wan0 | ip netns exec "$s" nft -f -
 bash "$ROOT/deploy/server/gofro-warp" render-namespace-firewall | ip netns exec "$w" nft -f -
 ip netns exec "$r" nft -f - <<'EOF'
 table ip fw4_simulation {
@@ -129,7 +129,6 @@ check("203.0.113.5")
 
 # The two fake addresses resolve to the same server. Confirm the negotiated
 # sizes in both directions, including the SYN-ACK returning through DNAT.
-run(r,"nft","-f",str(pathlib.Path(fixtures)/"warp-core.nft"))
 check("203.0.113.5")
 run(c, "python3", "-c", '''
 import socket
@@ -142,7 +141,6 @@ for ip, low, high in [("198.18.0.2", 0, 1240), ("198.18.0.3", 1380, 1460)]:
         local_mss = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
         assert low < peer_mss <= high and low < local_mss <= high, (ip, peer_mss, local_mss)
 ''')
-run(r,"nft","-f",str(pathlib.Path(fixtures)/"warp.nft"))
 print("PASS: bidirectional Core and WARP MSS on the same destination")
 
 # Both domains point to one real IP; only the WARP fake lease changes egress.
@@ -173,12 +171,9 @@ check("blocked")
 run(s,"ip","rule","add","pref","10900","from","10.202.1.0/24","iif","gt0","lookup","10900")
 check("203.0.113.5")
 
-# Adversarial maintenance misroute: inject both a native default and native NAT
-# that production kernel-WG setup deliberately never creates. Even a working
-# plaintext uplink must not let forwarded WARP-selected traffic fall through.
+# Simulate a live control path after the MASQUE device goes offline.
 run(w,"ip","link","set","CloudflareWARP","down")
 run(w,"ip","route","replace","default","via","169.254.203.1","dev","gofro-warp1")
-run(s,"nft","add","rule","inet","gofro_server","postrouting","iifname","gofro-warp0","ip","saddr","169.254.203.2","oifname","wan0","masquerade")
 assert probe(w,"198.51.100.10") == "203.0.113.1", "injected plaintext uplink is broken; failure test would be meaningless"
 check("blocked")
 run(r,"nft","-f",str(pathlib.Path(fixtures)/"warp-off.nft"))

@@ -182,10 +182,10 @@ with tempfile.TemporaryDirectory(prefix='gofro-dns-egress-',dir='/run') as tempo
             process=subprocess.Popen(['ip','netns','exec',ns,'python3','-u','-c',server_code,address,str(root/(kind+'.jsonl'))],stdout=subprocess.PIPE,text=True)
             processes.append(process)
             assert select.select([process.stdout],[],[],5)[0] and process.stdout.readline().strip()=='ready'
-        key='A'*43+'='
+        server=json.loads((pathlib.Path(fixtures)/'dns-server.json').read_text())
         routing={'domain_rules':[{'name':target,'enabled':True,'matcher':{'type':'suffix','value':target+'.example'},'target':target} for target in ('direct','vpn','warp','block')],
                  'ip_rules':[],'default_target':'vpn','mode':'rules'}
-        (root/'config.json').write_text(json.dumps({'vpn_enabled':True,'active_server_key':key,'servers':[{'name':'Fixture','endpoint':'192.0.2.254:51820','public_key':key}], 'routing':routing}))
+        (root/'config.json').write_text(json.dumps({'vpn_enabled':True,'active_server_key':server['public_key'],'servers':[server], 'routing':routing}))
         (root/'empty.dat').write_bytes(b'')
         salt=bytes(range(32));digest=hashlib.scrypt(b'namespace-only',salt=salt,n=16384,r=8,p=1,dklen=32)
         (root/'password').touch(mode=0o600)

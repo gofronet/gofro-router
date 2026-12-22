@@ -36,8 +36,7 @@ case "${GOFRO_APPLY_LOCK_FD:-}" in
 	''|8) ;;
 	*) die 'invalid inherited apply lock descriptor' ;;
 esac
-# v17 procd holds FD8 without the environment contract. Never reopen that
-# inode while its parent holds the lock: a second open description deadlocks.
+# Never reopen the inode while procd holds FD8: a second open description deadlocks.
 if inherited="$(stat -Lc '%d:%i' /proc/self/fd/8 2>/dev/null)"; then
 	[ "$inherited" = "$(stat -c '%d:%i' "$state/apply.lock")" ] || die 'inherited apply lock inode mismatch'
 	# Also safely acquires a same-inode descriptor that was not yet locked.

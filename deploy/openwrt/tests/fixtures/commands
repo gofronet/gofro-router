@@ -4,7 +4,7 @@ set -eu
 name=${0##*/}
 printf '%s:%s\n' "$name" "$*" >> "$FS/commands"
 if [ -e "$FS/stop-fail-after-activation" ] && [ "$(cat "$FS/stop-fail-after-activation")" = "$name:$*" ] &&
-	[ "$(readlink "$FS/usr/lib/gofro/current")" = "$FS/usr/lib/gofro/releases/0.5.16" ]; then
+	[ "$(readlink "$FS/usr/lib/gofro/current")" = "$FS/usr/lib/gofro/releases/0.6.1" ]; then
 	exit 1
 fi
 if [ "${KILL_MATCH:-}" = "$name:$*" ]; then
@@ -16,7 +16,6 @@ if [ "${FAIL_MATCH:-}" = "$name:$*" ] && { [ "${FAIL_ALWAYS:-0}" = 1 ] || [ ! -e
 	if [ -e "$FS/replacement-guard" ]; then cp "$FS/replacement-guard" "$FS/etc/gofro/guard-device"; fi
 	exit 1
 fi
-if [ "$name:$*" = 'gofro-relay:mtu' ]; then printf '1379\n'; exit 0; fi
 case "$name" in
 uci)
 	case "${1:-}" in -q|-X|-m) shift ;; esac
@@ -191,7 +190,6 @@ mv)
 		exit 1
 	fi
 	;;
-wg) case "$1" in genkey) printf 'private-key\n' ;; pubkey) printf 'public-key\n' ;; *) exit 2 ;; esac ;;
 openssl)
 	case "$1" in
 	rand) [ "$*" = 'rand -hex 16' ]; printf '0123456789abcdef0123456789abcdef\n' ;;
@@ -218,19 +216,12 @@ jsonfilter)
 		exit
 	fi
 	manifest=0
-	json_file=
-	case "$*" in *routing-legacy.json*) json_file=$2 ;; esac
 	case "$*" in *gofro-router-manifest*.json*) manifest=1 ;; esac
 	while [ "$1" != -e ]; do shift; done
-	if [ -n "$json_file" ]; then
-		field=${2#@.}
-		sed -n "s/.*\"$field\":\"\([^\"]*\)\".*/\1/p" "$json_file"
-		exit
-	fi
 	if [ "$manifest" = 1 ]; then
 		case "$2" in
 		'@.schema') printf '1\n' ;;
-		'@.version') printf '0.5.16\n' ;;
+		'@.version') printf '0.6.1\n' ;;
 		'@.target') printf 'x86_64-openwrt-linux-musl\n' ;;
 		'@.archive') printf 'gofro-router-x86_64-openwrt-linux-musl.tar.gz\n' ;;
 		'@.sha256') printf '%064d\n' 0 ;;
@@ -246,7 +237,6 @@ jsonfilter)
 	'@.version') basename "$(readlink "$FS/usr/lib/gofro/current")" ;;
 	'@.dns_active'|'@.dataplane_active') printf 'true\n' ;;
 	'@.degraded')
-		[ "$(basename "$(readlink "$FS/usr/lib/gofro/current")")" != 0.5.15 ] || exit 1
 		printf '%s\n' "${DEGRADED:-false}"
 		;;
 	'@.vpn_enabled') if [ -e "$FS/core-selected" ]; then echo true; else echo false; fi ;;
@@ -263,13 +253,13 @@ uclient-fetch)
 		;;
 	esac
 	current=$(basename "$(readlink "$FS/usr/lib/gofro/current")")
-	if [ "$current" = 0.5.16 ]; then [ -L "$FS/etc/rc.d/S18gofro-guard" ] || exit 1; fi
+	if [ "$current" = 0.6.1 ]; then [ -L "$FS/etc/rc.d/S18gofro-guard" ] || exit 1; fi
 	[ "${BAD_HEALTH:-}" != "$current" ]
 	[ "${DEGRADED:-false}" = false ] # The real health endpoint returns HTTP 503 otherwise.
 	;;
-gofro-agent|gofro-relay|gofro-core)
+gofro-agent|gofro-core)
 	if [ "${1:-}" = --version ]; then
-		case "$0" in */releases/0.5.15/*) printf '%s 0.5.15\n' "$name" ;; *) printf '%s 0.5.16\n' "$name" ;; esac
+		case "$0" in */releases/0.6.0/*) printf '%s 0.6.0\n' "$name" ;; *) printf '%s 0.6.1\n' "$name" ;; esac
 		exit
 	fi
 	case " $* " in *' --init-security '*)
@@ -290,24 +280,11 @@ gofro-agent|gofro-relay|gofro-core)
 		printf '%s:%s:%s\n' "$name" "${1:-}" "$current" >> "$FS/services"
 		case "$name:${1:-}:$current" in
 		gofro-core:stop:*) rm -f "$FS/core-running" ;;
-		gofro-agent:start:0.5.15|gofro-agent:restart:0.5.15)
-			rm -rf "$FS/at-old-start"
-			cp -R "$FS/uci" "$FS/at-old-start"
-			cp "$FS/etc/gofro/tls-cert.pem" "$FS/at-old-cert"
-			cp "$FS/etc/gofro/tls-key.pem" "$FS/at-old-key"
-			if [ -e "$FS/etc/gofro/routing-legacy.json" ]; then cp "$FS/etc/gofro/routing-legacy.json" "$FS/at-old-history"; fi
-			if [ -e "$FS/runtime-guard" ]; then cp "$FS/runtime-guard" "$FS/at-old-guard"; fi
-			if [ -e "$FS/etc/gofro/guard-device" ]; then cp "$FS/etc/gofro/guard-device" "$FS/at-old-boot-device"; fi
-			;;
-		gofro-agent:stop:0.5.14|gofro-agent:stop:0.5.16)
+		gofro-agent:stop:0.6.0|gofro-agent:stop:0.6.1)
 			rm -f "$FS/agent-running"
 			"$FS/usr/libexec/gofro/guard" stop
 			;;
-		gofro-agent:start:0.5.14|gofro-agent:restart:0.5.14|gofro-agent:start:0.5.16|gofro-agent:restart:0.5.16)
-			# This is the agent/full-reconcile boundary; production shell never retires history.
-			if [ -e "$FS/etc/gofro/routing-legacy.json" ]; then
-				cp -p "$FS/etc/gofro/routing-legacy.json" "$FS/at-new-history"
-			fi
+		gofro-agent:start:0.6.0|gofro-agent:restart:0.6.0|gofro-agent:start:0.6.1|gofro-agent:restart:0.6.1)
 			"$FS/usr/libexec/gofro/guard" prepare >/dev/null
 			current_device=br-old
 			[ ! -e "$FS/changed-device" ] || current_device=br-home
@@ -331,11 +308,9 @@ gofro-agent|gofro-relay|gofro-core)
 					cp "$FS/runtime-guard" "$FS/expected-guard"
 					exit 1
 				fi
-				rm -f "$FS/etc/gofro/routing-legacy.json"
 				rm -f "$FS/runtime-guard" "$FS/expected-guard"
 				printf 'agent:full-reconcile-complete\n' >> "$FS/commands"
 			elif [ "${BAD_HEALTH:-}" != "$current" ] && [ "${DEGRADED:-false}" = false ]; then
-				rm -f "$FS/etc/gofro/routing-legacy.json"
 				rm -f "$FS/runtime-guard" "$FS/expected-guard"
 			fi
 			;;

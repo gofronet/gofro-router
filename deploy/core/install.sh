@@ -18,10 +18,10 @@ if [[ ${1:-} == --check ]]; then check=true; shift; fi
 root=/opt/gofro-core
 managed=false
 tcp_cc=system
-if [[ ${1:-} == --core || ${1:-} == --core-update ]]; then
+if [[ ${1:-} == --install || ${1:-} == --update ]]; then
     [[ $EUID == 0 && $check == false && -f $base/../libexec/gofro-core/managed.py ]] || die 'need a verified server bundle and root'
     managed=true
-    if [[ $1 == --core ]]; then
+    if [[ $1 == --install ]]; then
         [[ $# == 3 && ! -e $root/current && ! -e /etc/gofro/version ]] || die 'need a fresh VPS'
         host=$2
         dns=$3
@@ -35,7 +35,7 @@ if [[ ${1:-} == --core || ${1:-} == --core-update ]]; then
                 "$(sed -n 's/^RATE_MBPS=//p' "$root/current/environment")"
     fi
 elif [[ -e $root/managed && $check == false ]]; then
-    die 'use --core-update for a managed VPS'
+    die 'use --update for a managed VPS'
 fi
 (( $# >= 2 && $# <= 4 )) || die 'usage: install.sh [--check] WAN_INTERFACE SERVER_JSON [RATE_MBPS [TCP_CC]]'
 wan=$1
@@ -69,10 +69,7 @@ else
     [[ ! -e $root/current && ! -e $service && ! -L $service ]] || die 'existing service or release'
     if nft list table inet gofro_core &>/dev/null; then die 'existing gofro_core firewall table'; fi
 fi
-if systemctl is-active --quiet wg-quick@gt0.service || systemctl is-enabled --quiet wg-quick@gt0.service ||
-   systemctl is-active --quiet gofro-relay.service || systemctl is-enabled --quiet gofro-relay.service; then
-    die 'stop and disable the legacy tunnel and relay before migrating this VPS'
-fi
+if [[ -f /etc/gofro/version ]]; then die 'another Gofro installation exists'; fi
 if ip link show dev gt0 &>/dev/null && ! systemctl is-active --quiet gofro-core.service; then
     die 'gt0 is already owned by another service'
 fi
@@ -92,9 +89,8 @@ cleanup() {
 trap cleanup EXIT
 if $managed; then
     install -m 600 "$base/../libexec/gofro-core/"{profiles,managed}.py "$stage/"
-    install -m 755 "$base/gofro-server-install" "$base/gofro-warp" "$base/../libexec/gofro-wgcf" "$stage/"
-    install -m 644 "$base/../share/gofro/"{WGCF-LICENSE,WGCF.md} "$stage/"
-    for path in /usr/local/sbin/gofro-warp /usr/local/libexec/gofro-wgcf; do
+    install -m 755 "$base/gofro-server-install" "$base/gofro-warp" "$stage/"
+    for path in /usr/local/sbin/gofro-warp /usr/local/sbin/gofro-server-install; do
         target="$root/current/${path##*/}"
         if [[ -L $path || -e $path ]]; then
             [[ $(readlink "$path") == "$target" ]] || die "foreign $path"

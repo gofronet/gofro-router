@@ -52,7 +52,6 @@ pub(crate) fn reconcile_locked(state: &AppState, _apply: &std::fs::File) -> Resu
     state.fake_dns.set_vpn_enabled(config.vpn_enabled);
     external("dns-cleanup", || crate::network::cleanup_dns_flows(state))?;
     external("network", || apply_network(state, &config))?;
-    external("retire", || crate::network::retire_legacy_routing(state))?;
     clear_guard(state)?;
     state.routing_degraded.store(false, Ordering::Relaxed);
     Ok(())

@@ -190,10 +190,10 @@ print("PASS:", source, "->", address, port, transport, "source/ID/question/A ver
 failures, completed, logs = [], 0, []
 with tempfile.TemporaryDirectory(prefix="gofro-real-dns-", dir="/run") as temporary:
     root = pathlib.Path(temporary)
-    key = "A" * 43 + "="  # Syntactically valid fixture, never used for a connection.
+    server = json.loads((pathlib.Path(fixtures) / "dns-server.json").read_text())
     (root / "config.json").write_text(json.dumps({
-        "vpn_enabled": True, "active_server_key": key,
-        "servers": [{"name": "Never contacted", "endpoint": "192.0.2.254:51820", "public_key": key}],
+        "vpn_enabled": True, "active_server_key": server["public_key"],
+        "servers": [server],
         "routing": {"domain_rules": [], "ip_rules": [], "default_target": "vpn", "mode": "rules"},
     }))
     (root / "empty.dat").write_bytes(b"")

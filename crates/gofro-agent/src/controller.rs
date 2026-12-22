@@ -71,7 +71,7 @@ fn update_config(
     // user-requested switch. The apply lock excludes concurrent writers.
     // Boot reconciliation must also work before the WAN comes up.
     let core = if matches!(change, Change::Network) && next.vpn_enabled {
-        mode::active_server(&next)?.core.as_ref()
+        Some(&mode::active_server(&next)?.core)
     } else {
         None
     };
@@ -102,14 +102,6 @@ fn update_config(
         .routing
         .write()
         .map_err(|_| anyhow!("routing lock poisoned"))?;
-    // Replay desired state, then restore legacy addresses and pre-update disk state.
-    let mut previous_network = None;
-    if matches!(change, Change::Network) {
-        external("snapshot", || {
-            previous_network = crate::network::Snapshot::capture(state)?;
-            Ok(())
-        })?;
-    }
     // An install failure must never enter rollback: no mutation was protected.
     install_guard(state, &config.device_exclusions)?;
     let result = (|| {
@@ -132,15 +124,11 @@ fn update_config(
             return Err(committed_failure(state, &config, error, true));
         }
         let rollback = {
-            let network = (|| {
-                if matches!(change, Change::Network) {
-                    external("network", || mode::apply_network(state, &config))?;
-                    if let Some(snapshot) = &previous_network {
-                        snapshot.restore(state)?;
-                    }
-                }
-                Ok::<_, anyhow::Error>(())
-            })();
+            let network = if matches!(change, Change::Network) {
+                external("network", || mode::apply_network(state, &config))
+            } else {
+                Ok(())
+            };
             let policy = apply_policy(state, &config, &active, &config.device_exclusions);
             network.and(policy)
         };

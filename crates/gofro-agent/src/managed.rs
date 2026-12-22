@@ -6,9 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use wireguard_status::managed::{
-    FriendNameInput, ManagedServerStatus, validate_name, validate_peer_key,
-};
+use types::{FriendNameInput, ManagedServerStatus, validate_name, validate_peer_key};
 
 use crate::{
     AppState,
@@ -26,7 +24,7 @@ pub(crate) use ssh::probe;
 
 static TEMPORARY: AtomicUsize = AtomicUsize::new(0);
 
-const UPGRADE_REQUIRED: &str = "VPS upgrade required: the installed/published Gofro release does not support owner protocol 2. Install a compatible signed release before retrying; existing peers were not replaced.";
+pub(crate) mod types;
 
 pub(crate) struct Probe {
     pub(crate) host: String,
@@ -79,7 +77,7 @@ pub(crate) fn create_profile(state: &AppState, public_key: &str) -> Result<Strin
         &private_key,
         &state.management_dir,
         &managed.host_key,
-        &profile_command(public_key, "create-profile", &managed.host),
+        "create-profile",
         None,
     )
 }
@@ -91,9 +89,7 @@ pub(crate) fn status(state: &AppState, public_key: &str) -> Result<ManagedServer
 
 pub(crate) fn restart(state: &AppState, public_key: &str) -> Result<ManagedServerStatus> {
     let _operation = managed_lock(state)?;
-    if public_key.starts_with("core:") {
-        maintain_core(state, Some(public_key))?;
-    }
+    maintain_core(state, Some(public_key))?;
     managed_ssh_unlocked(state, public_key, "restart-vpn")?;
     status_unlocked(state, public_key).context(CommittedRefreshFailed)
 }
@@ -122,9 +118,7 @@ fn maintain_core(state: &AppState, selected: Option<&str>) -> Result<()> {
         config
             .servers
             .iter()
-            .find(|s| {
-                Some(s.public_key.as_str()) == key && s.management.is_some() && s.core.is_some()
-            })
+            .find(|s| Some(s.public_key.as_str()) == key && s.management.is_some())
             .cloned()
     };
     let Some(server) = server else { return Ok(()) };
@@ -135,7 +129,7 @@ fn maintain_core(state: &AppState, selected: Option<&str>) -> Result<()> {
         "восстановите настройки маршрутизации перед продлением доступа"
     );
     let key = &server.public_key;
-    let request = renewal_command(server.core.as_ref().context("missing Core client")?)?;
+    let request = renewal_command(&server.core)?;
     let offer = managed_ssh_unlocked(state, key, &request)?;
     if offer.trim().is_empty() {
         return Ok(());
@@ -152,7 +146,7 @@ fn maintain_core(state: &AppState, selected: Option<&str>) -> Result<()> {
             .servers
             .iter()
             .find(|s| s.public_key == *key)
-            .and_then(|s| s.core.as_ref())
+            .map(|s| &s.core)
             .context("server removed during renewal")?;
         renewal_command(client)?
     };
@@ -224,7 +218,7 @@ pub(crate) fn create_friend(
         &private_key,
         &state.management_dir,
         &managed.host_key,
-        &profile_command(public_key, "create-friend", &managed.host),
+        "create-friend",
         Some(&input),
     )?;
     status_unlocked(state, public_key).context(CommittedRefreshFailed)
@@ -274,21 +268,9 @@ pub(crate) fn friend_profile(state: &AppState, public_key: &str, peer_key: &str)
         &private_key,
         &state.management_dir,
         &managed.host_key,
-        &profile_command(
-            public_key,
-            &format!("friend-profile {peer_key}"),
-            &managed.host,
-        ),
+        &format!("friend-profile {peer_key}"),
         None,
     )
-}
-
-fn profile_command(public_key: &str, operation: &str, host: &str) -> String {
-    if public_key.starts_with("core:") {
-        operation.to_owned()
-    } else {
-        format!("{operation} {}", endpoint(host))
-    }
 }
 
 fn managed_lock(state: &AppState) -> Result<std::sync::MutexGuard<'_, ()>> {
@@ -382,7 +364,11 @@ fn managed_server(state: &AppState, public_key: &str) -> Result<(ManagedServer, 
 }
 
 fn managed_server_config(config: &ControllerConfig, public_key: &str) -> Result<ManagedServer> {
-    validate_peer_key(public_key.strip_prefix("core:").unwrap_or(public_key))?;
+    validate_peer_key(
+        public_key
+            .strip_prefix("core:")
+            .context("invalid Core server ID")?,
+    )?;
     config
         .servers
         .iter()
@@ -395,16 +381,13 @@ fn managed_server_config(config: &ControllerConfig, public_key: &str) -> Result<
 
 pub(crate) fn parse_version(value: &str) -> Result<String> {
     let value = value.trim();
-    let Some(version) = value
-        .strip_prefix("gofro-server ")
-        .or_else(|| value.strip_prefix("gofro-core "))
-    else {
+    let Some(version) = value.strip_prefix("gofro-core ") else {
         bail!("unexpected server version output");
     };
-    if version.is_empty()
-        || !version
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    if !version
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        || semver(version).is_err()
     {
         bail!("unexpected server version output");
     }
@@ -417,13 +400,6 @@ fn temporary_path(dir: &Path, name: &str) -> PathBuf {
         std::process::id(),
         TEMPORARY.fetch_add(1, Ordering::Relaxed)
     ))
-}
-
-fn endpoint(host: &str) -> String {
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V6(_)) => format!("[{host}]:8443"),
-        _ => format!("{host}:8443"),
-    }
 }
 
 fn semver(value: &str) -> Result<(u64, u64, u64)> {

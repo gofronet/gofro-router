@@ -7,9 +7,9 @@ declare function test(name: string, run: () => Promise<void>): void;
 
 const status = statusSchema.parse({
   version: "test", update: { running: false, result: null },
-  vpn_enabled: false, tunnel_active: false, interface: "wg0", active_server_key: null,
+  vpn_enabled: false, tunnel_active: false, interface: "gt0", active_server_key: null,
   servers: [{ name: "VPS", endpoint: "203.0.113.1:8443", public_key: "key", managed: true }],
-  peer: null, stats: { rx_bps: 0, tx_bps: 0 }, history: [],
+  authenticated_age_seconds: null, stats: { rx_bps: 0, tx_bps: 0 }, history: [],
   routing: { config: { domain_rules: [], ip_rules: [], default_target: "direct" }, dns_active: false, fake_ips: 0, geosite_loaded: false, geoip_loaded: false, dataplane_active: false },
 });
 const complete = JSON.stringify({ type: "complete", status });
@@ -41,7 +41,7 @@ test("bootstrap parses split UTF-8, multiple lines, CRLF and optional skipped st
 
 test("bootstrap observation deadline aborts stalled headers/body without retry and clears after completion", async () => {
   const original = globalThis.fetch;
-  const input = { name: "VPS", host: "203.0.113.1", port: 22, password: "test-password" };
+  const input = { name: "VPS", host: "203.0.113.1", port: 22, password: "test-password", core_server_name: "vpn.test" };
   try {
     for (const mode of ["headers", "stage", "terminal", "complete"]) {
       let calls = 0;
@@ -111,10 +111,10 @@ test("bootstrap POST preserves CSRF and same-origin credentials without probe, h
     assert.equal(init?.cache, "no-store");
     assert.equal(new Headers(init?.headers).get("X-CSRF-Token"), "csrf-test");
     assert.equal(new Headers(init?.headers).get("Accept"), "application/x-ndjson");
-    assert.deepEqual(JSON.parse(String(init?.body)), { name: "VPS", host: "203.0.113.1", port: 22, password: "test-password" });
+    assert.deepEqual(JSON.parse(String(init?.body)), { name: "VPS", host: "203.0.113.1", port: 22, password: "test-password", core_server_name: "vpn.test" });
     return response;
   };
-  const send = () => api.servers.bootstrap("VPS", "203.0.113.1", 22, "test-password", () => {});
+  const send = () => api.servers.bootstrap("VPS", "203.0.113.1", 22, "test-password", () => {}, "vpn.test");
   setCsrfToken("csrf-test");
   try {
     assert.deepEqual(await send(), status);

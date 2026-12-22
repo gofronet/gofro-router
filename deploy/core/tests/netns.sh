@@ -11,7 +11,7 @@ router_exe=${ROUTER_BIN:-"$exe"}
 if [[ ${TEST_SLOW_LANE:-0} == 1 ]]; then
     # A fixed profile for comparing completion times with one slow connection.
     # Use a fresh set of lanes so only the discovery flow has sent bulk data.
-    [[ ${WG_REFERENCE:-0} == 0 && ${TEST_OUTAGE:-0} == 0 && ${TEST_PMTU:-0} == 0 &&
+    [[ ${TEST_OUTAGE:-0} == 0 && ${TEST_PMTU:-0} == 0 &&
         ${LANES:-8} == 8 && ${FLOWS:-20} == 20 && ${LOSS:-0} == 0 ]] || {
         echo 'TEST_SLOW_LANE requires 8 Core connections, 20 clients and no outages, PMTU tests or random loss' >&2
         exit 1
@@ -107,7 +107,6 @@ if [[ ${DELAY_MS:-0} != 0 || ${RATE_MBIT:-0} != 0 || ${LOSS:-0} != 0 ]]; then
 fi
 if [[ ${HTTPS_PROBE:-0} == 1 ]]; then
     # A separate, short-lived test identity for the site beyond both NATs.
-    # This also runs in WireGuard reference mode, without a tunnel CA.
     export HTTPS_DIR="$data"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
         -days 1 -subj /CN=site.test -addext subjectAltName=DNS:site.test \
@@ -115,41 +114,6 @@ if [[ ${HTTPS_PROBE:-0} == 1 ]]; then
         -keyout "$data/site.key" -out "$data/site.pem"
 fi
 nsenter -t "$web" -n python3 "$dir/tests/traffic.py" server &
-if [[ ${WG_REFERENCE:-0} == 1 ]]; then
-    # Optional reference, under the same netem, NAT and LAN settings.
-    # No key or traffic ever leaves these namespaces.
-    umask 077
-    wg genkey > "$data/local"
-    wg genkey > "$data/remote"
-    ip link add gt0 type wireguard
-    server ip link add gt0 type wireguard
-    ip addr add 10.202.0.2/32 dev gt0
-    server ip addr add 10.202.0.1/24 dev gt0
-    server wg set gt0 listen-port 51820 private-key "$data/remote" \
-        peer "$(wg pubkey < "$data/local")" allowed-ips 10.202.0.2/32
-    wg set gt0 private-key "$data/local" peer "$(wg pubkey < "$data/remote")" \
-        endpoint 192.0.2.1:51820 allowed-ips 0.0.0.0/0
-    ip link set gt0 mtu "$((${WAN_MTU:-1480} - 60))" up
-    server ip link set gt0 mtu "$((${WAN_MTU:-1480} - 60))" up
-    ip route add default dev gt0 table 100 metric 10 proto 186
-    echo 'WireGuard kernel reference'
-    if [[ ${PACE_MBIT:-0} != 0 ]]; then
-        # Compare with a paced kernel tunnel too. Both ends shape inner IP
-        # bytes; allow the same 3 ms burst or at least one full GSO buffer.
-        [[ $PACE_MBIT =~ ^[1-9][0-9]{0,5}$ ]]
-        burst=$((PACE_MBIT * 375))
-        if (( burst < 65536 )); then burst=65536; fi
-        for pid in self "$srv"; do
-            nsenter --net="/proc/$pid/ns/net" tc qdisc replace dev gt0 root handle 1: \
-                tbf rate "${PACE_MBIT}mbit" burst "$burst" limit 8mb
-            nsenter --net="/proc/$pid/ns/net" tc qdisc replace dev gt0 parent 1:1 \
-                fq_codel limit 4096 memory_limit 8mb
-        done
-        echo "WireGuard TBF + FQ-CoDel: $PACE_MBIT Mbit/s per direction"
-    fi
-    client python3 "$dir/tests/traffic.py" bench
-    exit 0
-fi
 python3 "$dir/profiles.py" "$data/keys" init 192.0.2.1 vpn.test
 python3 "$dir/profiles.py" "$data/keys" add 2
 python3 "$dir/profiles.py" "$data/keys" add 3

@@ -3,9 +3,6 @@ members = [
   "crates/gofro-agent",
   "crates/gofro-core",
   "crates/gofro-kdf",
-  "crates/gofro-relay",
-  "crates/gofro-server",
-  "crates/wireguard-status",
 ]
 resolver = "3"
 
@@ -43,8 +40,6 @@ tokio = { version = "1.54.2", features = [
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-wireguard-status = { path = "crates/wireguard-status" }
-gofro-relay = { path = "crates/gofro-relay" }
 gofro-kdf = { path = "crates/gofro-kdf" }
 gofro-core = { path = "crates/gofro-core", default-features = false }
 zeroize = "1"

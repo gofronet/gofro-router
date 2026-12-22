@@ -14,55 +14,23 @@ use crate::model::{
 };
 
 const MAX_RULES: usize = 128;
-const MAX_PROFILE_SIZE: usize = 4096;
-const ALLOWED_IPS: &str = "0.0.0.0/0";
-const KEEPALIVE: u16 = 10;
-const MTU: u16 = gofro_relay::TUNNEL_MTU;
-
 pub(crate) fn validate_server(server: &ServerProfile) -> Result<()> {
-    validate_saved_server(server)?;
-    if server
-        .endpoint
-        .rsplit_once(':')
-        .is_some_and(|(host, _)| host.contains([':', '[', ']']))
-    {
-        bail!(
-            "IPv6 endpoint не поддерживается. Укажите IPv4-адрес или имя сервера с IPv4 в формате host:port."
-        );
-    }
-    Ok(())
-}
-
-// Keep persisted legacy profiles readable without admitting new IPv6 endpoints.
-fn validate_saved_server(server: &ServerProfile) -> Result<()> {
     validate_server_name(&server.name)?;
     validate_emoji(&server.emoji)?;
-    validate_endpoint(&server.endpoint)?;
     if let Some(management) = &server.management {
         validate_management(management)?;
     }
-    if let Some(client) = &server.core {
-        client.validate()?;
-        anyhow::ensure!(
-            server.client_private_key.is_none()
-                && server
-                    .management
-                    .as_ref()
-                    .is_none_or(|m| client.warp && m.host == client.endpoint.ip().to_string())
-                && server.client_tunnel_address.as_ref() == Some(&client.address())
-                && server.endpoint == client.endpoint.to_string()
-                && server.public_key == core_id(client)?,
-            "параметры Gofro Core не совпадают с профилем"
-        );
-        return Ok(());
-    }
-    validate_wireguard_key(&server.public_key, "public")?;
-    if let Some(address) = &server.client_tunnel_address {
-        normalize_tunnel_address(address)?;
-    }
-    if let Some(private_key) = &server.client_private_key {
-        validate_wireguard_key(private_key, "private")?;
-    }
+    let client = &server.core;
+    client.validate()?;
+    anyhow::ensure!(
+        server
+            .management
+            .as_ref()
+            .is_none_or(|m| client.warp && m.host == client.endpoint.ip().to_string())
+            && server.endpoint == client.endpoint.to_string()
+            && server.public_key == core_id(client)?,
+        "параметры Gofro Core не совпадают с профилем"
+    );
     Ok(())
 }
 
@@ -99,51 +67,7 @@ pub(crate) fn validate_management(management: &ManagedServer) -> Result<()> {
     Ok(())
 }
 
-fn normalize_tunnel_address(address: &str) -> Result<String> {
-    let network = address
-        .parse::<Ipv4Net>()
-        .context("некорректный Address в WireGuard-профиле")?;
-    let octets = network.addr().octets();
-    if network.prefix_len() != 32
-        || octets[0] != 10
-        || octets[1] != 202
-        || octets[2] != 0
-        || !(2..=254).contains(&octets[3])
-    {
-        bail!("Gofro поддерживает Address из диапазона 10.202.0.2-10.202.0.254/32");
-    }
-    Ok(network.to_string())
-}
-
-fn validate_wireguard_key(key: &str, kind: &str) -> Result<()> {
-    let bytes = key.as_bytes();
-    if bytes.len() != 44
-        || bytes[43] != b'='
-        || !bytes[..43]
-            .iter()
-            .copied()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
-    {
-        bail!("некорректный WireGuard {kind} key");
-    }
-    Ok(())
-}
-
-fn validate_endpoint(endpoint: &str) -> Result<()> {
-    if endpoint.is_empty() || endpoint.len() > 255 || endpoint.chars().any(char::is_whitespace) {
-        bail!("некорректный endpoint");
-    }
-    let (host, port) = endpoint
-        .rsplit_once(':')
-        .context("endpoint должен иметь формат host:port")?;
-    if host.is_empty() || port.parse::<u16>().ok().filter(|port| *port > 0).is_none() {
-        bail!("endpoint должен иметь формат host:port");
-    }
-    Ok(())
-}
-
 // A CA and DNS name identify the server across certificate and address rotations.
-// The prefix also prevents collisions with legacy WireGuard public keys.
 fn core_id(client: &gofro_core::Client) -> Result<String> {
     use openssl::{base64, sha, x509::X509};
 
@@ -154,7 +78,7 @@ fn core_id(client: &gofro_core::Client) -> Result<String> {
     Ok(format!("core:{}", base64::encode_block(&hash.finish())))
 }
 
-fn parse_core(mut name: String, profile: &str) -> Result<ServerProfile> {
+pub(crate) fn parse_server_profile(mut name: String, profile: &str) -> Result<ServerProfile> {
     use openssl::{pkey::PKey, x509::X509};
 
     anyhow::ensure!(
@@ -183,117 +107,54 @@ fn parse_core(mut name: String, profile: &str) -> Result<ServerProfile> {
         emoji: String::new(),
         endpoint: client.endpoint.to_string(),
         public_key: core_id(&client)?,
-        client_tunnel_address: Some(client.address()),
-        client_private_key: None,
-        core: Some(client),
+        core: client,
         management: None,
     };
     validate_server(&server)?;
     Ok(server)
 }
 
-pub(crate) fn parse_server_profile(name: String, profile: &str) -> Result<ServerProfile> {
-    if profile.trim_start().starts_with('{') {
-        return parse_core(name, profile);
-    }
-    if profile.len() > MAX_PROFILE_SIZE {
-        bail!("WireGuard-профиль слишком большой");
-    }
-
-    let mut section = "";
-    let mut private_key = None;
-    let mut address = None;
-    let mut mtu = None;
-    let mut public_key = None;
-    let mut allowed_ips = None;
-    let mut endpoint = None;
-    let mut keepalive = None;
-
-    for raw_line in profile.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
+#[cfg(test)]
+pub(crate) fn test_server(key: char) -> ServerProfile {
+    // Generate a disposable CA once per test process. No committed credentials.
+    static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let profile = PROFILE.get_or_init(|| {
+        if let Ok(profile) = fs::read_to_string("/opt/keys/client-2.json")
+            && fs::read_to_string("/opt/core-test").as_deref().ok() == Some("isolated")
+        {
+            return profile;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = match line {
-                "[Interface]" => "interface",
-                "[Peer]" => "peer",
-                _ => bail!("неподдерживаемая секция WireGuard-профиля: {line}"),
-            };
-            continue;
+        let root = std::env::temp_dir().join(format!("gofro-cert-{}", std::process::id()));
+        for args in [
+            vec!["init", "1.1.1.1", "vpn.test"],
+            vec!["add", "2", "--warp"],
+        ] {
+            let result = std::process::Command::new("/usr/bin/python3")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../deploy/core/profiles.py"
+                ))
+                .arg(&root)
+                .args(args)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
         }
-        let (key, value) = line
-            .split_once('=')
-            .context("строка WireGuard-профиля должна иметь формат Key = Value")?;
-        let key = key.trim();
-        let value = value.trim();
-        if value.is_empty() {
-            bail!("пустое значение {key} в WireGuard-профиле");
-        }
-        match (section, key) {
-            ("interface", "PrivateKey") => set_profile_value(&mut private_key, value, key)?,
-            ("interface", "Address") => set_profile_value(&mut address, value, key)?,
-            ("interface", "MTU") => set_profile_value(&mut mtu, value, key)?,
-            ("peer", "PublicKey") => set_profile_value(&mut public_key, value, key)?,
-            ("peer", "AllowedIPs") => set_profile_value(&mut allowed_ips, value, key)?,
-            ("peer", "Endpoint") => set_profile_value(&mut endpoint, value, key)?,
-            ("peer", "PersistentKeepalive") => {
-                set_profile_value(&mut keepalive, value, key)?;
-            }
-            ("", _) => bail!("параметр {key} находится вне секции WireGuard-профиля"),
-            _ => bail!("неподдерживаемый параметр WireGuard-профиля: {key}"),
-        }
-    }
-
-    let client_tunnel_address =
-        normalize_tunnel_address(&required_profile_value(address, "Address")?)?;
-    let allowed_ips = required_profile_value(allowed_ips, "AllowedIPs")?
-        .split(',')
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .join(",");
-    if allowed_ips != ALLOWED_IPS {
-        bail!("Gofro поддерживает AllowedIPs = {ALLOWED_IPS}");
-    }
-    let persistent_keepalive: u16 = required_profile_value(keepalive, "PersistentKeepalive")?
-        .parse()
-        .context("PersistentKeepalive должен быть целым числом")?;
-    if persistent_keepalive != KEEPALIVE {
-        bail!("Gofro поддерживает PersistentKeepalive = {KEEPALIVE}");
-    }
-    let mtu: u16 = required_profile_value(mtu, "MTU")?
-        .parse()
-        .context("MTU должен быть целым числом")?;
-    if !matches!(mtu, MTU | 1280 | 1360) {
-        bail!("Gofro поддерживает MTU = {MTU}, 1280 или 1360");
-    }
-
-    let mut server = ServerProfile {
-        name,
-        emoji: String::new(),
-        endpoint: required_profile_value(endpoint, "Endpoint")?,
-        public_key: required_profile_value(public_key, "PublicKey")?,
-        client_tunnel_address: Some(client_tunnel_address),
-        client_private_key: Some(required_profile_value(private_key, "PrivateKey")?),
-        core: None,
-        management: None,
-    };
-    normalize_server_name(&mut server.name)?;
-    validate_server(&server)?;
-    Ok(server)
+        let json = fs::read_to_string(root.join("client-2.json")).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        json
+    });
+    parse_server_profile(
+        key.to_string(),
+        &profile.replace("vpn.test", &format!("{key}.test")),
+    )
+    .unwrap()
 }
-
-fn set_profile_value(slot: &mut Option<String>, value: &str, key: &str) -> Result<()> {
-    if slot.replace(value.to_owned()).is_some() {
-        bail!("параметр {key} указан несколько раз");
-    }
-    Ok(())
-}
-
-fn required_profile_value(value: Option<String>, key: &str) -> Result<String> {
-    value.with_context(|| format!("в WireGuard-профиле отсутствует {key}"))
-}
-
 pub(crate) fn normalize_routing(routing: &mut RoutingConfig) -> Result<()> {
     if routing.domain_rules.len() > MAX_RULES || routing.ip_rules.len() > MAX_RULES {
         bail!("допускается не более {MAX_RULES} правил каждого типа");
@@ -394,7 +255,7 @@ pub(crate) fn load(path: &Path) -> Result<ControllerConfig> {
         serde_json::from_str(&contents).with_context(|| format!("invalid {}", path.display()))?;
     for server in &mut config.servers {
         normalize_server_name(&mut server.name)?;
-        validate_saved_server(server)?;
+        validate_server(server)?;
     }
     normalize_routing(&mut config.routing)?;
     normalize_exclusions(&mut config.device_exclusions)?;
@@ -546,7 +407,7 @@ mod tests {
             VpnEgress::from_config(&load(&path).unwrap()).warp_source,
             Some(Ipv4Addr::new(10, 202, 1, 4))
         );
-        config.servers[0].core.as_mut().unwrap().warp = false;
+        config.servers[0].core.warp = false;
         assert!(VpnEgress::from_config(&config).warp_source.is_none());
         fs::remove_dir_all(root).unwrap();
     }
@@ -598,102 +459,14 @@ mod tests {
     }
 
     #[test]
-    fn validates_server_profile() {
-        let server = ServerProfile {
-            name: "Primary".into(),
-            emoji: String::new(),
-            endpoint: "vpn.example.com:8443".into(),
-            public_key: "aq2K6tZ6JqYCpNPLseGJPHceMMxxEdkx5AeRm6cEfSE=".into(),
-            client_tunnel_address: Some("10.202.0.2/32".into()),
-            client_private_key: None,
-            core: None,
-            management: None,
-        };
-        assert!(validate_server(&server).is_ok());
-        assert!(validate_endpoint("missing-port").is_err());
-    }
-
-    #[test]
-    fn parses_profile_without_exposing_private_key() {
-        let profile = r#"
-            [Interface]
-            PrivateKey = 4E64fyqMJsXY6YaAp8M3qM7r6Xj6YjAfuPeWbdMvIHE=
-            Address = 10.202.0.5/32
-            MTU = 1280
-
-            [Peer]
-            PublicKey = aq2K6tZ6JqYCpNPLseGJPHceMMxxEdkx5AeRm6cEfSE=
-            AllowedIPs = 0.0.0.0/0
-            Endpoint = vpn.example.com:8443
-            PersistentKeepalive = 10
-        "#;
-        let server = parse_server_profile("Primary".into(), profile).unwrap();
-        for endpoint in [
-            "[2606:4700:4700::1111]:8443",
-            "2606:4700:4700::1111:8443",
-            "[::ffff:1.1.1.1]:8443",
-            "[fe80::1%eth0]:8443",
-        ] {
-            assert!(
-                parse_server_profile(
-                    "Primary".into(),
-                    &profile.replace("vpn.example.com:8443", endpoint)
-                )
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("IPv4")
-            );
+    fn import_requires_a_client_json_profile() {
+        for profile in ["", "invalid", "{}", r#"{"mode":"client","id":2}"#] {
+            assert!(parse_server_profile("Test".to_owned(), profile).is_err());
         }
-        assert!(
-            parse_server_profile(
-                "Primary".into(),
-                &profile.replace("vpn.example.com:8443", "1.1.1.1:8443")
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            server.client_tunnel_address.as_deref(),
-            Some("10.202.0.5/32")
-        );
-        assert!(server.client_private_key.is_some());
-        let status = crate::model::ServerStatus::from(&server);
-        let json = serde_json::to_string(&status).unwrap();
-        assert!(!json.contains("client_private_key"));
-        assert!(!json.contains("4E64fyqMJsXY6YaAp8M3qM7r6Xj6YjAfuPeWbdMvIHE="));
-        assert!(
-            parse_server_profile("Primary".into(), &format!("{profile}\nDNS = 1.1.1.1")).is_err()
-        );
-        assert!(
-            parse_server_profile(
-                "Primary".into(),
-                &profile.replace("MTU = 1280", "MTU = 1360")
-            )
-            .is_ok()
-        );
-        assert!(
-            parse_server_profile(
-                "Primary".into(),
-                &profile.replace("MTU = 1280", "MTU = 1379")
-            )
-            .is_ok()
-        );
-        assert!(
-            parse_server_profile(
-                "Primary".into(),
-                &profile.replace("MTU = 1280", "MTU = 1380")
-            )
-            .is_err()
-        );
-        assert!(
-            parse_server_profile(
-                "Primary".into(),
-                &profile.replace("10.202.0.5/32", "10.202.0.1/32")
-            )
-            .is_err()
-        );
+        let mut profile = serde_json::to_value(test_server('T')).unwrap();
+        profile["unknown"] = true.into();
+        assert!(serde_json::from_value::<ServerProfile>(profile).is_err());
     }
-
     #[test]
     fn saves_private_keys_with_owner_only_permissions() {
         let path = std::env::temp_dir().join(format!("gofro-config-{}.json", std::process::id()));
@@ -702,16 +475,7 @@ mod tests {
             device_exclusions: vec![],
             vpn_enabled: false,
             active_server_key: None,
-            servers: vec![ServerProfile {
-                name: "Private".into(),
-                emoji: "🛰".into(),
-                endpoint: "vpn.example.com:8443".into(),
-                public_key: "aq2K6tZ6JqYCpNPLseGJPHceMMxxEdkx5AeRm6cEfSE=".into(),
-                client_tunnel_address: Some("10.202.0.2/32".into()),
-                client_private_key: Some("4E64fyqMJsXY6YaAp8M3qM7r6Xj6YjAfuPeWbdMvIHE=".into()),
-                core: None,
-                management: None,
-            }],
+            servers: vec![test_server('A')],
             routing: RoutingConfig::default(),
         };
 
@@ -720,22 +484,16 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(
-            fs::read_to_string(&path)
-                .unwrap()
-                .contains("client_private_key")
-        );
+        assert!(fs::read_to_string(&path).unwrap().contains("private_key"));
         fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn ignores_legacy_ap_ssid() {
         let config: ControllerConfig = serde_json::from_str(
-            r#"{"vpn_enabled":false,"active_server_key":null,"servers":[{"name":"Old","endpoint":"vpn.example.com:8443","public_key":"aq2K6tZ6JqYCpNPLseGJPHceMMxxEdkx5AeRm6cEfSE="}],"ap_ssid":"Old Wi-Fi"}"#,
+            r#"{"vpn_enabled":false,"active_server_key":null,"servers":[],"ap_ssid":"Old Wi-Fi"}"#,
         )
         .unwrap();
-        assert_eq!(config.servers[0].client_tunnel_address, None);
-        assert!(config.servers[0].client_private_key.is_none());
         assert!(
             serde_json::to_value(&config)
                 .unwrap()
@@ -745,13 +503,8 @@ mod tests {
     }
 
     #[test]
-    fn serializes_emoji_and_accepts_legacy_profiles() {
-        let legacy: ServerProfile = serde_json::from_str(
-            r#"{"name":" Old ","endpoint":"vpn.example.com:8443","public_key":"aq2K6tZ6JqYCpNPLseGJPHceMMxxEdkx5AeRm6cEfSE="}"#,
-        )
-        .unwrap();
-        assert!(legacy.emoji.is_empty());
-        let mut named = legacy.clone();
+    fn serializes_emoji() {
+        let mut named = test_server('B');
         normalize_server_name(&mut named.name).unwrap();
         named.emoji = "🛰".into();
         validate_server(&named).unwrap();
@@ -830,15 +583,12 @@ mod tests {
     }
 
     #[test]
-    fn loads_legacy_ipv6_profiles_without_rewriting_them() {
+    fn rejects_incompatible_profiles_without_rewriting_them() {
         let path =
             std::env::temp_dir().join(format!("gofro-config-ipv6-{}.json", std::process::id()));
         let contents = r#"{"vpn_enabled":false,"active_server_key":null,"servers":[{"name":"Legacy","endpoint":"[2606:4700:4700::1111]:8443","public_key":"aq2K6tZ6JqYCpNPLseGJPHceMMxxEdkx5AeRm6cEfSE="}]}"#;
         fs::write(&path, contents).unwrap();
-        let config = load(&path).unwrap();
-        assert_eq!(config.servers.len(), 1);
-        assert_eq!(config.servers[0].endpoint, "[2606:4700:4700::1111]:8443");
-        assert!(validate_server(&config.servers[0]).is_err());
+        assert!(load(&path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), contents);
         fs::remove_file(path).unwrap();
     }

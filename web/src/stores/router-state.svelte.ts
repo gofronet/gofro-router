@@ -66,7 +66,7 @@ export class RouterState {
   get connected(): boolean {
     if (this.statusUncertain || this.pollError) return false;
     const status = this.currentStatus;
-    return Boolean(status?.vpn_enabled && status.tunnel_active && status.peer?.handshake_age_seconds != null && status.peer.handshake_age_seconds <= 180);
+    return Boolean(status?.vpn_enabled && status.tunnel_active && status.core && status.authenticated_age_seconds != null);
   }
 
   private message(error: unknown): string {
@@ -453,7 +453,7 @@ export class RouterState {
     port: number,
     password: string,
     onStage: (stage: BootstrapStage) => void,
-    coreServerName?: string,
+    coreServerName: string,
   ): Promise<boolean> => {
     const generation = this.generation;
     return this.mutate("bootstrap-server", () =>

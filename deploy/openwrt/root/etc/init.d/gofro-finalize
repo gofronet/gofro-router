@@ -7,10 +7,8 @@ install_status_healthy() {
 	[ "$(jsonfilter -i "$status_file" -e '@.version' 2>/dev/null)" = "$1" ] || return 1
 	[ "$(jsonfilter -i "$status_file" -e '@.dns_active' 2>/dev/null)" = true ] || return 1
 	[ "$(jsonfilter -i "$status_file" -e '@.dataplane_active' 2>/dev/null)" = true ] || return 1
-	if [ "$1" != 0.5.15 ]; then
-		[ "$(jsonfilter -i "$status_file" -e '@.degraded' 2>/dev/null)" = false ] || return 1
-		[ ! -e "${STATE_DIR:-/etc/gofro}/routing-legacy.json" ] || return 1
-	fi
+	[ "$(jsonfilter -i "$status_file" -e '@.degraded' 2>/dev/null)" = false ] || return 1
+	[ ! -e "${STATE_DIR:-/etc/gofro}/routing-legacy.json" ] || return 1
 	tables="$(nft list tables)" || return 1
 	if printf '%s\n' "$tables" | grep -Eq '^table inet gofro_guard[[:space:]]*$'; then
 		echo 'warning: runtime guard retained; forwarding may be blocked even after restoring the old release' >&2
@@ -55,10 +53,6 @@ finalize_rollback() {
 	[ -d "$backup" ] || return 1
 	version=${previous##*/}
 	/etc/init.d/gofro-agent stop || return 1
-	if [ ! -e "$state_dir/core-only" ]; then
-		/etc/init.d/gofro-relay stop || return 1
-		/etc/init.d/gofro-relay start || return 1
-	fi
 	# start may rearm the guard without replacing an already-running procd instance.
 	/etc/init.d/gofro-agent restart || return 1
 	status_file="$(mktemp /tmp/gofro-rollback-status.XXXXXX)" || return 1

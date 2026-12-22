@@ -11,8 +11,8 @@
   let minutes = $state(5);
   const history = $derived(recentHistory(status.history, minutes));
   const rates = $derived([
-    { key: "rx", label: "Скачивание", total: "Получено", value: formatRate(status.stats.rx_bps), bytes: status.peer?.rx_bytes },
-    { key: "tx", label: "Отдача", total: "Передано", value: formatRate(status.stats.tx_bps), bytes: status.peer?.tx_bytes },
+    { key: "rx", label: "Скачивание", total: "Получено", value: formatRate(status.stats.rx_bps), bytes: status.core?.rx_bytes },
+    { key: "tx", label: "Отдача", total: "Передано", value: formatRate(status.stats.tx_bps), bytes: status.core?.tx_bytes },
   ]);
 </script>
 

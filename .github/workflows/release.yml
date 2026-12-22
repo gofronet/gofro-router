@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables iproute2 wireguard-tools
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables iproute2
       - run: |
           sudo unshare --mount --net --pid --fork --mount-proc bash -eu -c '
             mkdir -p /run/netns
@@ -92,7 +92,7 @@ jobs:
           cargo test --workspace --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iproute2 wireguard-tools jq ethtool
+          sudo apt-get install -y --no-install-recommends nftables iproute2 jq ethtool
           shellcheck deploy/core/*.sh deploy/core/tests/*.sh
           bash deploy/core/tests/ci.sh
           for file in deploy/openwrt/install.sh \
@@ -117,19 +117,17 @@ jobs:
           sh deploy/openwrt/tests/guard.sh
           sh deploy/openwrt/tests/network.sh
           sh deploy/openwrt/tests/transaction.sh
-          sh deploy/openwrt/tests/tunnel.sh
           sh deploy/openwrt/tests/update.sh
           sh deploy/openwrt/tests/version.sh
           python3 deploy/openwrt/tests/geodata.py
           sh deploy/openwrt/tests/wifi.sh
           sh deploy/openwrt/tests/onboarding.sh
           sh deploy/openwrt/tests/install-output.sh
-          for file in deploy/server/*.sh deploy/server/gofro-managed deploy/server/gofro-warp deploy/server/gofro-server-install deploy/server/tests/*.sh; do
+          for file in deploy/server/*.sh deploy/server/gofro-warp deploy/server/gofro-server-install deploy/server/tests/*.sh; do
             bash -n "$file"
           done
-          shellcheck -s bash deploy/server/*.sh deploy/server/gofro-managed deploy/server/gofro-warp deploy/server/gofro-server-install deploy/server/tests/*.sh
+          shellcheck -s bash deploy/server/*.sh deploy/server/gofro-warp deploy/server/gofro-server-install deploy/server/tests/*.sh
           bash deploy/server/tests/version.sh
-          bash deploy/server/tests/managed.sh
           bash deploy/server/tests/warp.sh
           cargo build --locked -p gofro-agent --bin gofro-agent
           FIXTURES=$(mktemp -d)
@@ -154,9 +152,6 @@ jobs:
               sh deploy/openwrt/tests/dataplane-netns.sh --run
               bash deploy/server/tests/warp-netns.sh
               bash deploy/server/tests/warp-network.sh
-              ip netns add gofro-kernel-test
-              ip netns exec gofro-kernel-test bash deploy/server/tests/warp-wireguard.sh
-              ip netns delete gofro-kernel-test
             '
           sudo -n docker run --rm --network none --cap-add NET_ADMIN --user 0:0 \
             -v "$GITHUB_WORKSPACE:/src:ro" -w /src gofro-mode-test \
@@ -261,11 +256,8 @@ jobs:
             export "$cflags=${!cflags:-} -DBROKEN_CLANG_ATOMICS"
           fi
           cargo zigbuild --locked --release \
-            --target "$TARGET" -p gofro-agent -p gofro-relay -p gofro-core
-          if [[ $TARGET == x86_64-unknown-linux-musl ]]; then
-            cargo zigbuild --locked --release --target "$TARGET" -p gofro-server
-          fi
-          for binary in gofro-agent gofro-relay gofro-core; do
+            --target "$TARGET" -p gofro-agent -p gofro-core
+          for binary in gofro-agent gofro-core; do
             path="target/openwrt/$TARGET/release/$binary"
             if readelf -l "$path" | grep -q INTERP; then
               echo "$path has a dynamic interpreter" >&2
@@ -276,12 +268,6 @@ jobs:
               exit 1
             fi
           done
-          if [[ $TARGET == x86_64-unknown-linux-musl ]]; then
-            path=target/openwrt/$TARGET/release/gofro-server
-            if readelf -l "$path" | grep -q INTERP; then exit 1; fi
-            if readelf -d "$path" | grep -q NEEDED; then exit 1; fi
-            "$path" --version
-          fi
           path="target/openwrt/$TARGET/release/gofro-agent"
           case "$TARGET" in
             armv5te-unknown-linux-musleabi)
@@ -302,7 +288,7 @@ jobs:
             riscv64gc-unknown-linux-musl) runner=qemu-riscv64 cpu=rv64 ;;
             x86_64-unknown-linux-musl) runner='' cpu='' ;;
           esac
-          for binary in gofro-agent gofro-relay gofro-core; do
+          for binary in gofro-agent gofro-core; do
             path="target/openwrt/$TARGET/release/$binary"
             if [[ -n $runner ]]; then
               "$runner" -cpu "$cpu" "$path" --version
@@ -328,15 +314,6 @@ jobs:
           path: |
             target/openwrt/${{ matrix.target }}/release/gofro-agent
             target/openwrt/${{ matrix.target }}/release/gofro-core
-            target/openwrt/${{ matrix.target }}/release/gofro-relay
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        with:
-          name: release-server-${{ matrix.target }}
-          path: target/openwrt/${{ matrix.target }}/release/gofro-server
           if-no-files-found: error
           retention-days: 7
 
@@ -355,30 +332,18 @@ jobs:
           pattern: release-binaries-*
           path: ${{ runner.temp }}/binaries
 
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        with:
-          name: release-server-x86_64-unknown-linux-musl
-          path: ${{ runner.temp }}/binaries/release-server-x86_64-unknown-linux-musl
-
       - name: Package bundle
         env:
           GEOSITE_VERSION: '20260824014107'
           GEOSITE_SHA256: f6ed069213b5cb087ebb2d60d0b086b5eb0de42b4de0eba90cbacc4790d6a78e
           GEOIP_VERSION: '202608050239'
           GEOIP_SHA256: c67bd077eb102cec74fab759b73d17f99275f56af10a87c14d9fd983508f5ce1
-          WGCF_VERSION: '2.3.1'
-          WGCF_SHA256: 4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8
         run: |
           set -euo pipefail
           DIST=$RUNNER_TEMP/dist
           GEODATA=$RUNNER_TEMP/geodata
           BINARIES=$RUNNER_TEMP/binaries
           mkdir -p "$DIST" "$GEODATA"
-          # Registration control-plane only; payload uses kernel WireGuard.
-          curl --fail --location --retry 3 --connect-timeout 20 --max-time 120 \
-            "https://github.com/ViRb3/wgcf/releases/download/v$WGCF_VERSION/wgcf_${WGCF_VERSION}_linux_amd64" \
-            -o "$RUNNER_TEMP/wgcf"
-          printf '%s  %s\n' "$WGCF_SHA256" "$RUNNER_TEMP/wgcf" | sha256sum -c -
           curl --fail --location --retry 3 \
             "https://github.com/v2fly/domain-list-community/releases/download/$GEOSITE_VERSION/dlc.dat" \
             -o "$GEODATA/geosite.dat"
@@ -399,13 +364,7 @@ jobs:
             mkdir -p "$bundle"
             if [[ $platform == server ]]; then
               install -D -m 755 deploy/server/gofro-server-install "$bundle/root/usr/local/sbin/gofro-server-install"
-              install -D -m 755 deploy/server/gofro-managed "$bundle/root/usr/local/sbin/gofro-managed"
               install -D -m 755 deploy/server/gofro-warp "$bundle/root/usr/local/sbin/gofro-warp"
-              install -D -m 755 "$RUNNER_TEMP/wgcf" "$bundle/root/usr/local/libexec/gofro-wgcf"
-              install -D -m 644 deploy/server/WGCF-LICENSE "$bundle/root/usr/local/share/gofro/WGCF-LICENSE"
-              install -D -m 644 deploy/server/WGCF.md "$bundle/root/usr/local/share/gofro/WGCF.md"
-              install -D -m 755 "$BINARIES/release-server-$rust_target/gofro-server" "$bundle/root/usr/local/bin/gofro-router-server"
-              install -D -m 755 "$BINARIES/release-binaries-$rust_target/gofro-relay" "$bundle/root/usr/local/bin/gofro-relay"
               install -D -m 755 "$BINARIES/release-binaries-$rust_target/gofro-core" "$bundle/root/usr/local/bin/gofro-core"
               install -D -m 755 deploy/core/firewall.sh "$bundle/root/usr/local/libexec/gofro-core-firewall"
               install -D -m 644 deploy/core/gofro-core.service "$bundle/root/etc/systemd/system/gofro-core.service"
@@ -417,7 +376,6 @@ jobs:
               cp -R "deploy/$platform/root" "deploy/$platform/defaults" "$bundle/"
               install -D -m 755 "$BINARIES/release-binaries-$rust_target/gofro-agent" "$bundle/root/usr/bin/gofro-agent"
               install -D -m 755 "$BINARIES/release-binaries-$rust_target/gofro-core" "$bundle/root/usr/bin/gofro-core"
-              install -D -m 755 "$BINARIES/release-binaries-$rust_target/gofro-relay" "$bundle/root/usr/bin/gofro-relay"
               install -D -m 644 GEODATA-LICENSES.md "$bundle/root/usr/share/gofro/GEODATA-LICENSES.md"
               install -m 644 "$GEODATA/geosite.dat" "$bundle/root/usr/share/gofro/geosite.dat"
               install -m 644 "$GEODATA/geoip.dat" "$bundle/root/usr/share/gofro/geoip.dat"
@@ -518,8 +476,7 @@ jobs:
             grep -qx install.sh <<< "$members"
             grep -qx update-public.pem <<< "$members"
             if [[ $target == x86_64-server-linux-musl ]]; then
-              grep -qx root/usr/local/bin/gofro-router-server <<< "$members"
-              grep -qx root/usr/local/bin/gofro-relay <<< "$members"
+              [[ $(grep -c '^root/usr/local/bin/[^/][^/]*$' <<< "$members") == 1 ]]
               grep -qx root/usr/local/bin/gofro-core <<< "$members"
               grep -qx root/usr/local/sbin/gofro-core-install <<< "$members"
               grep -qx root/usr/local/libexec/gofro-core/managed.py <<< "$members"
@@ -527,11 +484,10 @@ jobs:
               grep -qx root/usr/local/libexec/gofro-core-firewall <<< "$members"
               grep -qx root/etc/systemd/system/gofro-core.service <<< "$members"
               grep -qx root/usr/local/sbin/gofro-server-install <<< "$members"
-              grep -qx root/usr/local/sbin/gofro-managed <<< "$members"
               grep -qx root/usr/local/sbin/gofro-warp <<< "$members"
-              grep -qx root/usr/local/libexec/gofro-wgcf <<< "$members"
-              grep -qx root/usr/local/share/gofro/WGCF-LICENSE <<< "$members"
             else
+              [[ $(grep -c '^root/usr/bin/[^/][^/]*$' <<< "$members") == 2 ]]
+              grep -qx root/usr/bin/gofro-agent <<< "$members"
               grep -qx root/usr/sbin/gofro-update <<< "$members"
               grep -qx root/usr/bin/gofro-core <<< "$members"
               grep -qx root/etc/init.d/gofro-core <<< "$members"
@@ -623,6 +579,8 @@ jobs:
             [[ $STATE == true ]] || { echo 'published release already exists' >&2; exit 1; }
             gh release delete "$TAG" --yes
           fi
+          notes=(--generate-notes)
+          if [[ -s "docs/$TAG.md" ]]; then notes=(--notes-file "docs/$TAG.md"); fi
           gh release create "$TAG" "${ASSETS[@]}" --verify-tag --draft \
-            --generate-notes --title "Gofro Router $TAG"
+            "${notes[@]}" --title "Gofro Router $TAG"
           gh release edit "$TAG" --draft=false

@@ -7,7 +7,7 @@
   import DataTable from "../components/data-table.svelte";
   import type { Column } from "../components/data-table";
   import type { Server } from "../domain/models";
-  import { protocol, serverSearch, serverState, supported } from "../domain/servers";
+  import { serverSearch, serverState } from "../domain/servers";
   import ServerDialogs, { type ServerDialogFlow } from "../components/server-dialogs.svelte";
   import ServerMarker from "../components/server-marker.svelte";
   import { serverManagementPath } from "../router";
@@ -24,7 +24,7 @@
   const columns: Column<Server>[] = [
     { label: "Сервер", value: server => server.name },
     { label: "Состояние", value: server => stateOf(server).rank },
-    { label: "Протокол", value: protocol },
+    { label: "Протокол", value: () => "Gofro Core" },
     { label: "Действия", end: true },
   ];
 </script>
@@ -45,13 +45,10 @@
   <section class="empty">
     <span class="tile"><ServerIcon /></span>
     <h2>Добавьте первый сервер</h2>
-    <p>Импортируйте профиль Gofro Core{#if !status.core_only} или WireGuard{/if} либо настройте свой VPS по SSH.</p>
+    <p>Импортируйте профиль Gofro Core либо настройте свой VPS по SSH.</p>
     {@render add()}
   </section>
 {:else}
-  {#if status.core_only && status.servers.some(item => !item.core)}
-    <p class="notice">Этот роутер поддерживает только Gofro Core. Профили WireGuard сохранены, но подключиться к ним нельзя.</p>
-  {/if}
   <DataTable rows={status.servers} {columns} caption="Сохранённые серверы"
     initialSort={{ column: 1, direction: "descending" }} keyOf={server => server.public_key}
     searchLabel="Поиск серверов" placeholder="Имя, адрес, протокол" bind:query
@@ -72,7 +69,7 @@
         </td>
         <td class="status">
           <span class="tag {state.key}"><span class="dot"></span>{state.label}</span>
-          {#if enabled && server.core && status.core && !stale}
+          {#if enabled && status.core && !stale}
             <small class:stalled={Boolean(status.core.stalled)}>
               {#if status.core.stalled}
                 Без ответа: {status.core.stalled} из {status.core.connected}
@@ -83,7 +80,7 @@
           {/if}
         </td>
         <td class="protocol">
-          {protocol(server)}
+          Gofro Core
           <small>{server.managed ? "Свой VPS" : "Импорт"}</small>
         </td>
         <td class="actions">
@@ -93,7 +90,7 @@
             </a>
             <button class="icon-btn" type="button" title="Изменить профиль" aria-label={`Настройки ${server.name}`} disabled={app.busy || stale}
               onclick={() => flow = { kind: "edit", publicKey: server.public_key }}><Pencil size={15} /></button>
-            <button class="btn" type="button" disabled={app.busy || stale || (!enabled && !supported(status, server))}
+            <button class="btn" type="button" disabled={app.busy || stale}
               aria-label={enabled ? "Отключить VPN" : `Подключить ${server.name}`}
               onclick={() => flow = enabled ? { kind: "disconnect" } : { kind: "connect", publicKey: server.public_key }}>
               {enabled ? "Отключить" : "Подключить"}

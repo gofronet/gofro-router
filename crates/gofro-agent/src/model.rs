@@ -2,7 +2,6 @@ use std::net::Ipv4Addr;
 
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
-use wireguard_status::PeerStatus;
 
 use crate::stats::{HistoryPoint, LiveStats};
 
@@ -102,18 +101,14 @@ pub(crate) struct ControllerConfig {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ServerProfile {
     pub(crate) name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) emoji: String,
     pub(crate) endpoint: String,
     pub(crate) public_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) client_tunnel_address: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) client_private_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) core: Option<gofro_core::Client>,
+    pub(crate) core: gofro_core::Client,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) management: Option<ManagedServer>,
 }
@@ -160,7 +155,6 @@ pub(crate) struct ServerStatus {
     pub(crate) endpoint: String,
     pub(crate) public_key: String,
     pub(crate) managed: bool,
-    pub(crate) core: bool,
 }
 
 impl From<&ServerProfile> for ServerStatus {
@@ -171,7 +165,6 @@ impl From<&ServerProfile> for ServerStatus {
             endpoint: server.endpoint.clone(),
             public_key: server.public_key.clone(),
             managed: server.management.is_some(),
-            core: server.core.is_some(),
         }
     }
 }
@@ -340,11 +333,10 @@ pub(crate) struct AgentStatus {
     pub(crate) update: UpdateStatus,
     pub(crate) vpn_enabled: bool,
     pub(crate) tunnel_active: bool,
-    pub(crate) core_only: bool,
     pub(crate) interface: String,
     pub(crate) active_server_key: Option<String>,
     pub(crate) servers: Vec<ServerStatus>,
-    pub(crate) peer: Option<PeerStatus>,
+    pub(crate) authenticated_age_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) core: Option<gofro_core::Status>,
     pub(crate) stats: LiveStats,
@@ -425,10 +417,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_profiles_are_imported_and_status_omits_secrets() {
-        let server: ServerProfile =
-            serde_json::from_str(r#"{"name":"Old","endpoint":"vpn:8443","public_key":"key"}"#)
-                .unwrap();
+    fn profiles_require_core_credentials_and_status_omits_secrets() {
+        assert!(
+            serde_json::from_str::<ServerProfile>(
+                r#"{"name":"Test","endpoint":"192.0.2.1:443","public_key":"key"}"#
+            )
+            .is_err()
+        );
+        let server = crate::config::test_server('D');
         assert!(server.management.is_none());
         assert!(server.emoji.is_empty());
         let json = serde_json::to_string(&ServerStatus::from(&server)).unwrap();

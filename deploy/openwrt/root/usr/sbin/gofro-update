@@ -123,7 +123,7 @@ platform_for() {
 
 enough_memory() {
 	case "$1" in ''|*[!0-9]*) return 1 ;; esac
-	[ "$1" -ge 49152 ]
+	[ "$1" -ge 81920 ]
 }
 
 ensure_packages() {
@@ -149,8 +149,8 @@ detect_platform() {
 case "$#:${1:-}" in
 	0:) mode=update ;;
 	1:--install) mode=install; setup_arg= ;;
-	2:--install) case "$2" in [A-Z][A-Z]|--core-only) mode=install; setup_arg=$2 ;; *) die 'expected --core-only or a two-letter uppercase country code' ;; esac ;;
-	*) die 'usage: gofro-update [--install [COUNTRY | --core-only]]' ;;
+	2:--install) case "$2" in [A-Z][A-Z]) mode=install; setup_arg=$2 ;; *) die 'expected a two-letter uppercase country code' ;; esac ;;
+	*) die 'usage: gofro-update [--install [COUNTRY]]' ;;
 esac
 if [ -e /etc/gofro/onboarding-state ]; then
 	case "$(cat /etc/gofro/onboarding-state)" in
@@ -165,12 +165,19 @@ fi
 
 detect_platform
 MEMORY_KIB="$(awk '$1 == "MemTotal:" { print $2; exit }' /proc/meminfo)" || die 'router memory is unavailable'
-enough_memory "$MEMORY_KIB" || die 'at least 48 MiB RAM must be visible to OpenWrt (64 MiB device)'
-
+enough_memory "$MEMORY_KIB" || die 'Gofro Core requires at least 80 MiB RAM visible to OpenWrt'
+# Never execute activation or recovery against a different installation layout.
+if [ -e /etc/gofro/layout ]; then
+	[ "$(cat /etc/gofro/layout)" = core-v1 ] || die 'unsupported Gofro installation layout'
+elif [ "$mode" = update ] || [ -L /usr/lib/gofro/current ] || [ -e /etc/gofro/version ] ||
+	[ -e /etc/gofro/openwrt-owned-v16 ] || [ -e /etc/gofro/controller.json ] || [ -e /etc/gofro/update-previous ]; then
+	die 'Gofro Core requires a fresh installation'
+fi
+if [ ! -s /etc/gofro/update-previous ]; then
+	if uci -q get network.gt0 >/dev/null; then die 'Core installation conflicts with network.gt0'; fi
+	if [ "$mode" = install ] && [ -e /sys/class/net/gt0 ]; then die 'gt0 already exists'; fi
+fi
 if [ "$mode" = install ]; then
-	if [ "$setup_arg" = --core-only ] || [ -e /etc/gofro/core-only ]; then
-		[ "$MEMORY_KIB" -ge 81920 ] || die 'Gofro Core requires at least 80 MiB RAM visible to OpenWrt'
-	fi
 	[ ! -e /etc/gofro/version ] || [ -s /etc/gofro/install-pending ] || die 'Gofro is already installed'
 else
 	[ -s "$KEY" ] || die 'update public key is missing'
@@ -210,6 +217,7 @@ archive="$(jsonfilter -i "$TMP/$MANIFEST" -e '@.archive')"
 sha256="$(jsonfilter -i "$TMP/$MANIFEST" -e '@.sha256')"
 [ "$schema" = 1 ] || die 'release schema is invalid'
 valid_version "$version" || die 'release version is invalid'
+[ "$version" = 0.6.0 ] || version_newer "$version" 0.6.0 || die 'a Core release is required'
 [ -z "$RELEASE_TAG" ] || [ "$RELEASE_TAG" = "v$version" ] || die 'signed manifest does not match selected release'
 [ "$target" = "$TARGET" ] || die 'release target is invalid'
 [ "$archive" = "$ARCHIVE" ] || die 'release archive is invalid'

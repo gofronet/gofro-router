@@ -16,7 +16,7 @@
     import Dialog from "./dialog.svelte";
     import VpsSetup from "./vps-setup.svelte";
     import type { Server } from "../domain/models";
-    import { protocol, serverSearch, serverState, supported } from "../domain/servers";
+    import { serverSearch, serverState } from "../domain/servers";
     import { tableRows } from "./data-table";
     import { p as path, serverManagementPath, isActive, navigate, route } from "../router";
     import ServerMarker from "./server-marker.svelte";
@@ -30,8 +30,6 @@
     const status = $derived(app.status);
     let name = $state("");
     let profile = $state("");
-    let endpoint = $state("");
-    let publicKey = $state("");
     let setupRunning = $state(false);
     const busy = $derived(app.busy || setupRunning);
     const stale = $derived(Boolean(app.pollError || app.statusUncertain));
@@ -62,7 +60,6 @@
     // the last selected profile while VPN is on.
     const fallback = $derived(active ? status.servers.find(item => item.public_key !== status.active_server_key) : undefined);
     const lastInUse = $derived(active && status.vpn_enabled && !fallback);
-    const invalidFallback = $derived(status.vpn_enabled && fallback && !supported(status, fallback));
     const flowKey = $derived(
         flow ? `${flow.kind}:${"publicKey" in flow ? flow.publicKey : ""}` : "",
     );
@@ -83,15 +80,11 @@
         if (flow?.kind === "edit" && server) {
             originalProfile = JSON.stringify(server);
             name = server.name;
-            endpoint = server.endpoint;
-            publicKey = server.public_key;
             emoji = server.emoji || "";
             return;
         }
         name = "";
         profile = "";
-        endpoint = "";
-        publicKey = "";
         emoji = "";
     });
 
@@ -161,7 +154,7 @@
             return showError(
                 "Размер профиля не должен превышать 64 КиБ.",
             );
-        if (status.core_only && !profile.trimStart().startsWith("{"))
+        if (!profile.trimStart().startsWith("{"))
             return showError("Для этого роутера нужен профиль Gofro Core в формате JSON.");
         if (profile.trimStart().startsWith("{")) {
             try { JSON.parse(profile); }
@@ -181,7 +174,7 @@
     }
 
     async function connect() {
-        if (!server || busy || !supported(status, server)) return;
+        if (!server || busy) return;
         if (!app.requireFreshStatus()) return;
         if (
             server.public_key !== status.active_server_key &&
@@ -209,8 +202,8 @@
             return showError("Название не должно быть длиннее 60 символов.");
         const next = {
             name: name.trim(),
-            endpoint: server.managed || server.core ? server.endpoint : endpoint.trim(),
-            public_key: server.managed || server.core ? server.public_key : publicKey.trim(),
+            endpoint: server.endpoint,
+            public_key: server.public_key,
             emoji,
         };
         if (!next.endpoint || !next.public_key)
@@ -226,7 +219,7 @@
     }
 
     async function remove() {
-        if (!server || editBlocked || lastInUse || invalidFallback) return;
+        if (!server || editBlocked || lastInUse) return;
         const key = server.public_key;
         if (await app.removeServer(key)) {
             close();
@@ -312,7 +305,7 @@
                     class="choice-button"
                     class:chosen={item.public_key === status.active_server_key}
                     type="button"
-                    disabled={busy || stale || !supported(status, item) ||
+                    disabled={busy || stale ||
                         (item.public_key === status.active_server_key && status.vpn_enabled && status.tunnel_active)}
                     onclick={() =>
                         (flow = {
@@ -322,7 +315,7 @@
                         })}
                     ><ServerMarker emoji={item.emoji} /><span
                         ><strong>{item.name}</strong><small
-                            >{protocol(item)} · {supported(status, item) ? item.endpoint : "Недоступен на этом роутере"}</small
+                            >Gofro Core · {item.endpoint}</small
                         ></span
                     >{#if item.public_key === status.active_server_key}<Check
                             size={20}
@@ -349,7 +342,7 @@
                 onclick={() => (flow = { kind: "import" })}
                 ><Upload size={20} /><span
                     ><strong>Файл настроек VPN</strong><small
-                        >Gofro Core (.json){#if !status.core_only} или WireGuard (.conf){/if}</small
+                        >Gofro Core (.json)</small
                     ></span
                 ></button
             >
@@ -359,7 +352,7 @@
                 onclick={() => (flow = { kind: "vps" })}
                 ><ServerIcon size={20} /><span
                     ><strong>Свой сервер</strong><small
-                        >Настройка Gofro Core{#if !status.core_only} или WireGuard{/if} через SSH</small
+                        >Настройка Gofro Core через SSH</small
                     ></span
                 ></button
             >
@@ -374,12 +367,12 @@
                     /></label
                 >
                 <span class="file-field"
-                    >Профиль клиента (.json{#if !status.core_only} или .conf{/if})<span class="file-upload"
+                    >Профиль клиента (.json)<span class="file-upload"
                         ><input
                             id={fileId}
                             bind:this={fileInput}
                             type="file"
-                            accept={status.core_only ? ".json,application/json" : ".json,.conf,application/json,text/plain"}
+                            accept=".json,application/json"
                             aria-label="Выберите профиль VPN"
                             onchange={readFile}
                         /><label class="btn file-upload-button" for={fileId}
@@ -412,7 +405,6 @@
         {:else if flow.kind === "vps"}
             <VpsSetup
                 {app}
-                coreOnly={status.core_only}
                 {stale}
                 bind:running={setupRunning}
                 {onadded}
@@ -442,29 +434,11 @@
                         {/each}
                     </select>
                 </label>
-                {#if !server.managed && !server.core}<label class="field"
-                        >Адрес и порт сервера<input
-                            bind:value={endpoint}
-                            placeholder="vpn.example.org:51820"
-                            autocapitalize="off"
-                            spellcheck="false"
-                            required
-                            maxlength="255"
-                        /></label
-                    ><label class="field"
-                        >Публичный ключ WireGuard<input
-                            bind:value={publicKey}
-                            autocapitalize="off"
-                            spellcheck="false"
-                            required
-                            maxlength="128"
-                        /></label
-                    >{/if}
                 <dl class="key-values">
-                    {#if server.managed || server.core}<div>
+                    <div>
                         <dt>Адрес сервера</dt>
                         <dd class="mono">{server.endpoint}</dd>
-                    </div>{/if}
+                    </div>
                     <div>
                         <dt>Состояние</dt>
                         <dd>{serverState(status, server, stale, app.connected).label}</dd>
@@ -479,14 +453,12 @@
                     Профиль изменился на роутере. Откройте его заново, чтобы увидеть актуальные данные.
                 </p>{:else if lastInUse}<p class="notice mt-3">
                     Чтобы удалить последний сервер, сначала отключите VPN.
-                </p>{:else if invalidFallback}<p class="notice mt-3">
-                    Резервный профиль WireGuard недоступен. Сначала выберите другой сервер Gofro Core или отключите VPN.
                 </p>{/if}
                 <div class="form-actions">
                     <button
                         class="btn ghost danger"
                         type="button"
-                        disabled={editBlocked || lastInUse || invalidFallback}
+                        disabled={editBlocked || lastInUse}
                         onclick={() =>
                             (flow = {
                                 kind: "delete",
@@ -498,11 +470,7 @@
                 </div>
             </form>
         {:else if flow.kind === "connect" && server}
-            {#if supported(status, server)}
                 <p class="dialog-intro">Подключиться к серверу «{server.name}»? Интернет может ненадолго прерваться.</p>
-            {:else}
-                <p class="notice warning">На этом роутере доступен только Gofro Core.</p>
-            {/if}
             <div class="form-actions">
                 <button
                     class="btn ghost"
@@ -512,7 +480,7 @@
                 ><button
                     class="btn primary"
                     type="button"
-                    disabled={busy || stale || !supported(status, server)}
+                    disabled={busy || stale}
                     onclick={connect}>Подключить</button
                 >
             </div>
@@ -542,8 +510,6 @@
                 <p class="notice warning" role="alert">Профиль изменился на роутере. Перед удалением откройте его заново.</p>
             {:else if lastInUse}
                 <p class="notice warning">Чтобы удалить последний сервер, сначала отключите VPN.</p>
-            {:else if invalidFallback}
-                <p class="notice warning">Сначала выберите другой сервер Gofro Core или отключите VPN.</p>
             {:else if fallback}
                 <p class="notice" class:warning={status.vpn_enabled}>
                     {status.vpn_enabled
@@ -560,7 +526,7 @@
                 ><button
                     class="btn primary danger"
                     type="button"
-                    disabled={editBlocked || lastInUse || invalidFallback}
+                    disabled={editBlocked || lastInUse}
                     onclick={remove}>Удалить</button
                 >
             </div>

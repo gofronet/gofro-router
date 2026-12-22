@@ -370,7 +370,7 @@ mod tests {
             "1.1.1.1".into(),
             22,
             "unused-password".into(),
-            None,
+            "vpn.test".into(),
             &mut |stage| stages.push(stage),
         )
         .unwrap_err();

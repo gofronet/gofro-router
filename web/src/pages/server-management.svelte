@@ -13,7 +13,7 @@
   import ServerMarker from "../components/server-marker.svelte";
   import { p, route, serverManagementPath } from "../router";
   import { formatAgo } from "../format";
-  import { protocol, serverState, supported } from "../domain/servers";
+  import { serverState } from "../domain/servers";
   import { friendNameSchema } from "../api/schemas";
   import type { FriendPeer, ManagedServerStatus, Profile } from "../domain/models";
 
@@ -27,7 +27,7 @@
   const server = $derived(status.servers.find((item) => item.public_key === serverKey));
   const selected = $derived(serverKey === status.active_server_key);
   const stale = $derived(Boolean(app.pollError || app.statusUncertain));
-  const core = $derived(!stale && server?.core && selected ? status.core : undefined);
+  const core = $derived(!stale && selected ? status.core : undefined);
   const cannotChange = $derived(busy || stale);
   let details = $state<ManagedServerStatus | null>(null);
   let inspection = $state("");
@@ -170,10 +170,10 @@
   function downloadProfile(): void {
     if (!profile) return;
     try {
-      const url = URL.createObjectURL(new Blob([profile.profile], { type: server?.core ? "application/json" : "text/plain;charset=utf-8" }));
+      const url = URL.createObjectURL(new Blob([profile.profile], { type: "application/json" }));
       const link = document.createElement("a");
       link.href = url;
-      link.download = server?.core ? "gofro-core.json" : "wg.conf";
+      link.download = "gofro-core.json";
       document.body.append(link);
       link.click();
       link.remove();
@@ -253,21 +253,18 @@
     <div class="stack">
       <section class="panel">
         <div class="panel-head">
-          <h2>{protocol(server)}</h2>
+          <h2>Gofro Core</h2>
           <span class="tag {state.key}"><span class="dot"></span>{state.label}</span>
         </div>
         <div class="panel-body">
-          {#if !supported(status, server)}
-            <p class="notice">На этом роутере доступен только Gofro Core.</p>
-          {/if}
           {#if core?.stalled}
             <p class="notice warning" role="status">{core.stalled < core.connected
               ? "Часть соединений не отвечает дольше 3 секунд. Новые пакеты идут по оставшимся каналам."
               : "Все соединения ждут ответа дольше 3 секунд. Если связь не восстановится, роутер подключится заново."}</p>
           {/if}
           <dl class="key-values">
-            {#if !stale && selected && status.peer}
-              <div><dt>{server.core ? "Последняя проверка связи" : "Последний обмен ключами"}</dt><dd>{formatAgo(status.peer.handshake_age_seconds)}</dd></div>
+            {#if !stale && selected && status.core}
+              <div><dt>Последняя проверка связи</dt><dd>{formatAgo(status.authenticated_age_seconds)}</dd></div>
             {/if}
             {#if core}
               <div><dt>Соединений</dt><dd>{core.connected}</dd></div>
@@ -288,7 +285,7 @@
               </dl>
             </details>
           {/if}
-          <button class="btn w-full" type="button" disabled={cannotChange || (!enabled && !supported(status, server))}
+          <button class="btn w-full" type="button" disabled={cannotChange}
             onclick={() => editFlow = enabled ? { kind: "disconnect" } : { kind: "connect", publicKey: server.public_key }}>
             {enabled ? "Отключить VPN" : "Подключить VPN"}
           </button>
@@ -426,7 +423,7 @@
       {/if}
       <div class="form-actions peer-share-actions">
         <button class="btn" type="button" onclick={copyProfile}>Копировать текст</button>
-        <button class="btn primary" type="button" onclick={downloadProfile}>Скачать {server?.core ? "gofro-core.json" : "wg.conf"}</button>
+        <button class="btn primary" type="button" onclick={downloadProfile}>Скачать gofro-core.json</button>
       </div>
       {#if shareMessage}<p class="small mt-3" role="status">{shareMessage}</p>{/if}
     {:else if busy}<p class="dialog-intro">Получаем конфигурацию доступа…</p>
@@ -455,10 +452,10 @@
   <Dialog title={warpEnable ? "Включить WARP на VPS?" : "Отключить WARP на VPS?"} onclose={() => warpDialog = false} {busy}>
     {#if warpEnable}
       <p class="dialog-intro">Сайты с маршрутом «VPN → WARP» будут открываться через Cloudflare. Адрес VPS для остального трафика сохранится.</p>
-      <p class="notice">Для регистрации Gofro использует неофициальную утилиту wgcf из подписанного пакета. Трафик пойдёт через WireGuard в ядре Linux. Сторонняя установка WARP останется без изменений.</p>
+      <p class="notice">Для выбранных правил VPS использует Cloudflare WARP через MASQUE. Если соединение недоступно, трафик этих правил блокируется.</p>
       <label class="checkbox-field">
         <input type="checkbox" bind:checked={warpTerms} disabled={busy} />
-        <span>Я принимаю <a href="https://www.cloudflare.com/application/terms/" target="_blank" rel="noreferrer">условия Cloudflare WARP</a> и разрешаю регистрацию и настройку WireGuard на VPS.</span>
+        <span>Я принимаю <a href="https://www.cloudflare.com/application/terms/" target="_blank" rel="noreferrer">условия Cloudflare WARP</a> и разрешаю установить и зарегистрировать клиент Cloudflare на VPS.</span>
       </label>
     {:else}
       <p class="dialog-intro">WARP отключится для всех роутеров этого VPS. Сайты с правилом «VPN → WARP» станут недоступны, без перехода на обычный IP. Обычный VPN продолжит работать.</p>

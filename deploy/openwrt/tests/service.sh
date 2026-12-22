@@ -6,7 +6,7 @@ SERVICE="$ROOT/deploy/openwrt/root/usr/libexec/gofro/service"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-if "$SERVICE" reboot gofro-relay 2>/dev/null; then exit 1; fi
+if "$SERVICE" reboot gofro-core 2>/dev/null; then exit 1; fi
 if "$SERVICE" restart router 2>/dev/null; then exit 1; fi
 cat > "$TMP/reboot" <<'EOF'
 #!/bin/sh

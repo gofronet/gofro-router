@@ -26,7 +26,7 @@ pub(super) struct BootstrapInput {
     host: String,
     port: u16,
     password: String,
-    core_server_name: Option<String>,
+    core_server_name: String,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,7 +82,7 @@ pub(super) struct WarpInput {
 pub(super) async fn set_warp(
     State(state): State<AppState>,
     Json(input): Json<WarpInput>,
-) -> Result<Json<wireguard_status::managed::ManagedServerStatus>, ApiError> {
+) -> Result<Json<crate::managed::types::ManagedServerStatus>, ApiError> {
     tokio::task::spawn_blocking(move || {
         crate::managed::set_warp(&state, &input.public_key, input.enabled, input.accept_terms)
     })
@@ -249,14 +249,14 @@ pub(super) async fn create_managed_profile(
 pub(super) async fn managed_server_status(
     State(state): State<AppState>,
     Json(input): Json<ServerKeyInput>,
-) -> Result<Json<wireguard_status::managed::ManagedServerStatus>, ApiError> {
+) -> Result<Json<crate::managed::types::ManagedServerStatus>, ApiError> {
     managed_status(state, input.public_key).await
 }
 
 pub(super) async fn restart_managed_server(
     State(state): State<AppState>,
     Json(input): Json<ServerKeyInput>,
-) -> Result<Json<wireguard_status::managed::ManagedServerStatus>, ApiError> {
+) -> Result<Json<crate::managed::types::ManagedServerStatus>, ApiError> {
     tokio::task::spawn_blocking(move || crate::managed::restart(&state, input.public_key.trim()))
         .await
         .context("managed restart task failed")
@@ -268,7 +268,7 @@ pub(super) async fn restart_managed_server(
 pub(super) async fn create_friend(
     State(state): State<AppState>,
     Json(input): Json<CreateFriendInput>,
-) -> Result<Json<wireguard_status::managed::ManagedServerStatus>, ApiError> {
+) -> Result<Json<crate::managed::types::ManagedServerStatus>, ApiError> {
     tokio::task::spawn_blocking(move || {
         crate::managed::create_friend(&state, &input.public_key, &input.name)
     })
@@ -282,7 +282,7 @@ pub(super) async fn create_friend(
 pub(super) async fn rename_friend(
     State(state): State<AppState>,
     Json(input): Json<RenameFriendInput>,
-) -> Result<Json<wireguard_status::managed::ManagedServerStatus>, ApiError> {
+) -> Result<Json<crate::managed::types::ManagedServerStatus>, ApiError> {
     tokio::task::spawn_blocking(move || {
         crate::managed::rename_friend(&state, &input.public_key, &input.peer_key, &input.name)
     })
@@ -296,7 +296,7 @@ pub(super) async fn rename_friend(
 pub(super) async fn revoke_friend(
     State(state): State<AppState>,
     Json(input): Json<FriendProfileInput>,
-) -> Result<Json<wireguard_status::managed::ManagedServerStatus>, ApiError> {
+) -> Result<Json<crate::managed::types::ManagedServerStatus>, ApiError> {
     tokio::task::spawn_blocking(move || {
         crate::managed::revoke_friend(&state, &input.public_key, &input.peer_key)
     })
@@ -324,7 +324,7 @@ pub(super) async fn friend_profile(
 async fn managed_status(
     state: AppState,
     public_key: String,
-) -> Result<Json<wireguard_status::managed::ManagedServerStatus>, ApiError> {
+) -> Result<Json<crate::managed::types::ManagedServerStatus>, ApiError> {
     tokio::task::spawn_blocking(move || crate::managed::status(&state, public_key.trim()))
         .await
         .context("managed status task failed")
@@ -342,7 +342,6 @@ mod tests {
     fn bootstrap_status() -> AgentStatus {
         AgentStatus {
             core: None,
-            core_only: false,
             device_exclusions: vec![],
             version: env!("CARGO_PKG_VERSION"),
             update: UpdateStatus {
@@ -355,7 +354,7 @@ mod tests {
             interface: "gt0".into(),
             active_server_key: None,
             servers: vec![],
-            peer: None,
+            authenticated_age_seconds: None,
             stats: Default::default(),
             history: vec![],
             routing: RoutingStatus {
@@ -425,12 +424,12 @@ mod tests {
             ]
         );
         let input: BootstrapInput = serde_json::from_str(
-            r#"{"name":"VPS","host":"1.1.1.1","port":22,"password":"secret"}"#,
+            r#"{"name":"VPS","host":"1.1.1.1","port":22,"password":"secret","core_server_name":"vpn.test"}"#,
         )
         .unwrap();
         assert_eq!(input.port, 22);
         assert!(serde_json::from_str::<BootstrapInput>(
-            r#"{"name":"VPS","host":"1.1.1.1","port":22,"password":"secret","host_key":"browser-key"}"#
+            r#"{"name":"VPS","host":"1.1.1.1","port":22,"password":"secret","core_server_name":"vpn.test","host_key":"browser-key"}"#
         ).is_err());
     }
 

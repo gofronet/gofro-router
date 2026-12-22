@@ -11,7 +11,6 @@
   import RouteTest from "../components/route-test.svelte";
   import Dialog from "../components/dialog.svelte";
   import { connectionCount, formatAgo } from "../format";
-  import { protocol, supported } from "../domain/servers";
   import { targets } from "./routing-rules";
 
   const app = getAppContext();
@@ -21,8 +20,7 @@
   const rules = $derived([...routing.domain_rules, ...routing.ip_rules]);
   const stale = $derived(Boolean(app.pollError || app.statusUncertain));
   const empty = $derived(!status.servers.length);
-  const usable = $derived(server && supported(status, server));
-  const needsProfile = $derived(!status.servers.some(item => supported(status, item)));
+  const needsProfile = $derived(status.servers.length === 0);
   const stateLabel = $derived(
     stale ? "Нет данных о VPN" :
     app.mutation === "mode" ? status.vpn_enabled ? "Отключаем VPN…" : "Подключаем VPN…" :
@@ -34,7 +32,7 @@
   function toggleVpn() {
     if (!app.requireFreshStatus()) return;
     if (status.vpn_enabled) flow = { kind: "disconnect" };
-    else if (usable) void app.setMode(true);
+    else if (server) void app.setMode(true);
     else flow = { kind: needsProfile ? "add" : "choose" };
   }
 </script>
@@ -51,8 +49,8 @@
       <a class="active-server" href={serverManagementPath(server.public_key)} title={`Подробнее о сервере ${server.name}`}>
         {#if server.emoji}<span aria-hidden="true" class="flag">{server.emoji}</span>{/if}
         <strong>{server.name}</strong>
-        <span>{protocol(server)}</span>
-        {#if server.core && status.core && !stale && status.vpn_enabled}
+        <span>Gofro Core</span>
+        {#if status.core && !stale && status.vpn_enabled}
           {#if status.core.stalled}
             <span class="connections stalled">Без ответа: {status.core.stalled} из {status.core.connected}</span>
           {:else if app.connected}
@@ -66,22 +64,19 @@
     {/if}
   </div>
   <div class="connection-actions">
-    {#if usable || status.vpn_enabled}
+    {#if server || status.vpn_enabled}
       <button class="btn" type="button" disabled={app.busy || stale} onclick={() => flow = { kind: "choose" }}>
         <ArrowLeftRight class="icon" />Сменить сервер
       </button>
     {/if}
     <button class="btn primary" type="button" disabled={app.busy || stale} onclick={toggleVpn}>
       {#if needsProfile && !status.vpn_enabled}<Plus class="icon" />Добавить сервер
-      {:else if !usable && !status.vpn_enabled}<ArrowLeftRight class="icon" />Выбрать сервер
+      {:else if !server && !status.vpn_enabled}<ArrowLeftRight class="icon" />Выбрать сервер
       {:else}<Power class="icon" />{status.vpn_enabled ? "Отключить VPN" : "Подключить VPN"}{/if}
     </button>
   </div>
 </div>
 
-{#if server && !usable}
-  <p class="notice">Этот роутер поддерживает только Gofro Core. {needsProfile ? "Добавьте профиль Core для подключения." : "Выберите сервер с этим протоколом."}</p>
-{/if}
 {#if !empty || status.history.length}<TrafficPanel />{/if}
 <div class="overview-grid">
   <section class="panel" aria-labelledby="network-title">
@@ -119,8 +114,8 @@
       <dl class="key-values">
         <div><dt>Адрес сервера</dt><dd class="mono">{server.endpoint}</dd></div>
         <div><dt>Интерфейс</dt><dd class="mono">{status.interface || "—"}</dd></div>
-        <div><dt>{server.core ? "Проверка связи" : "Обмен ключами"}</dt><dd>{stale || !status.vpn_enabled ? "—" : formatAgo(status.peer?.handshake_age_seconds)}</dd></div>
-        {#if server.core && status.core}
+        <div><dt>Проверка связи</dt><dd>{stale || !status.vpn_enabled ? "—" : formatAgo(status.authenticated_age_seconds)}</dd></div>
+        {#if status.core}
           {#if !stale && status.core.stalled}
             <div><dt>Соединений без ответа</dt><dd>{status.core.stalled} из {status.core.connected}</dd></div>
           {/if}

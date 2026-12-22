@@ -24,7 +24,7 @@ if [ "$1" = reboot ] && [ "$2" = router ]; then
 fi
 
 case "$2" in
-	gofro-core|gofro-relay) ;;
+	gofro-core) ;;
 	*) echo "Unknown service: $2" >&2; exit 2 ;;
 esac
 

@@ -17,7 +17,7 @@ use std::{
     },
 };
 
-// Thread-local operation runner: no PATH changes, services, nft or WireGuard.
+// The thread-local runner isolates tests from live services and nftables.
 #[derive(Default)]
 struct Runner {
     kernel_guard: Vec<crate::model::MacAddress>,
@@ -239,11 +239,11 @@ fn network_rollback_failure_still_restores_old_policy() {
             .failures
             .extend(["network", "network"])
     });
-    assert!(mutate(&fixture.0, "edit").is_err());
+    assert!(mutate(&fixture.0, "select").is_err());
     RUNNER.with_borrow(|runner| {
         assert_eq!(
             runner.as_ref().unwrap().calls,
-            ["snapshot", "guard", "network", "network", "policy"]
+            ["probe-core", "guard", "network", "network", "policy"]
         )
     });
     assert!(fixture.0.routing_degraded.load(Ordering::Relaxed));
@@ -336,12 +336,11 @@ pub(super) fn run_external(step: &'static str) -> Option<Result<()>> {
                     assert!(runner.guarded);
                     runner.guarded = false;
                 }
-                "network" | "select-peer" | "confirm-core" | "policy" | "retire"
-                | "dns-cleanup" => {
+                "network" | "select-peer" | "confirm-core" | "policy" | "dns-cleanup" => {
                     assert!(runner.guarded)
                 }
                 "probe-core" => assert!(!runner.guarded),
-                "snapshot" | "sync" => {}
+                "sync" => {}
                 _ => panic!("unexpected external operation: {step}"),
             }
             Ok(())
@@ -416,16 +415,7 @@ impl Drop for Fixture {
 }
 
 fn server(key: char) -> ServerProfile {
-    ServerProfile {
-        name: key.to_string(),
-        emoji: String::new(),
-        endpoint: "vpn.example:8443".into(),
-        public_key: format!("{}=", key.to_string().repeat(43)),
-        client_tunnel_address: Some("10.202.0.2/32".into()),
-        client_private_key: None,
-        core: None,
-        management: None,
-    }
+    crate::config::test_server(key)
 }
 
 #[test]
@@ -436,22 +426,7 @@ fn core_probe_fails_before_disrupting_the_current_peer() {
     let fixture = Fixture::new();
     let state = &fixture.0;
     let before = fs::read(&state.config_path).unwrap();
-    let key = {
-        let mut config = state.config.lock().unwrap();
-        let other = &mut config.servers[1];
-        other.core = Some(gofro_core::Client {
-            endpoint: "192.0.2.1:443".parse().unwrap(),
-            server_name: "test.example".into(),
-            id: 2,
-            warp: false,
-            identity: gofro_core::Identity {
-                ca: String::new(),
-                certificate: String::new(),
-                private_key: String::new(),
-            },
-        });
-        other.public_key.clone()
-    };
+    let key = server('B').public_key;
     RUNNER.with_borrow_mut(|r| r.as_mut().unwrap().failures.push_back("probe-core"));
     assert!(select_server(state, &key).is_err());
     RUNNER.with_borrow(|r| assert_eq!(r.as_ref().unwrap().calls, ["probe-core"]));
@@ -474,25 +449,15 @@ fn core_transport_lifecycle() {
     RUNNER.with_borrow_mut(|r| *r = None);
     let state = &mut fixture.0;
     state.mode_command = "/usr/libexec/gofro/mode".into();
-    let old =
-        parse_server_profile("Old".into(), &fs::read_to_string("/opt/wg.conf").unwrap()).unwrap();
     let profile = fs::read_to_string("/opt/keys/client-2.json").unwrap();
     let core = parse_server_profile("Core".into(), &profile).unwrap();
     {
         let mut config = state.config.lock().unwrap();
-        config.servers = vec![old.clone(), core.clone()];
-        config.active_server_key = Some(old.public_key.clone());
+        config.servers = vec![core.clone()];
+        config.active_server_key = Some(core.public_key.clone());
         config.vpn_enabled = false;
         save(&state.config_path, &config).unwrap();
     }
-    let wg = || {
-        Command::new("wg")
-            .args(["show", "gt0", "peers"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    };
     let connected = || {
         for _ in 0..50 {
             if network::core_status().is_some_and(|s| s.connected == 4) {
@@ -502,62 +467,30 @@ fn core_transport_lifecycle() {
         }
         panic!("no live Core session");
     };
-    set_mode(state, true).unwrap();
-    assert!(wg());
-    // Fail after WireGuard was stopped, under the forwarding guard.
+    // Fail after probing under the forwarding guard.
     fs::write("/opt/fail-start", "").unwrap();
-    assert!(select_server(state, &core.public_key).is_err());
-    assert!(wg() && !state.routing_degraded.load(Ordering::Relaxed));
-    assert_eq!(
-        crate::config::load(&state.config_path)
-            .unwrap()
-            .active_server_key,
-        Some(old.public_key.clone())
-    );
+    assert!(set_mode(state, true).is_err());
+    assert!(!state.routing_degraded.load(Ordering::Relaxed));
+    assert!(!crate::config::load(&state.config_path).unwrap().vpn_enabled);
     fs::remove_file("/opt/fail-start").unwrap();
     // A running TUN with no authenticated data lanes must also roll back.
     fs::write("/opt/fail-connect", "").unwrap();
-    let error = select_server(state, &core.public_key).unwrap_err();
+    let error = set_mode(state, true).unwrap_err();
     assert!(format!("{error:#}").contains("Gofro Core authentication timed out"));
-    assert!(wg() && !state.routing_degraded.load(Ordering::Relaxed));
+    assert!(!state.routing_degraded.load(Ordering::Relaxed));
     assert!(!Path::new("/tmp/gofro-core/client.json").exists());
-    assert_eq!(
-        crate::config::load(&state.config_path)
-            .unwrap()
-            .active_server_key,
-        Some(old.public_key.clone())
-    );
+    assert!(!crate::config::load(&state.config_path).unwrap().vpn_enabled);
     fs::remove_file("/opt/fail-connect").unwrap();
     // On a slow path the real tunnel can need a second connection attempt.
     fs::write("/opt/slow-connect", "").unwrap();
     let start = std::time::Instant::now();
-    select_server(state, &core.public_key).unwrap();
+    set_mode(state, true).unwrap();
     assert!(start.elapsed() >= Duration::from_secs(10));
     fs::remove_file("/opt/slow-connect").unwrap();
     connected();
-    assert!(!wg() && !Path::new("/etc/gofro/relay-endpoint").exists());
-    assert!(!Path::new("/opt/relay").exists());
-    // A delayed netifd event for the previous WireGuard interface must not
-    // reach the mode helper after Core took over gt0.
-    for event in ["ifdown", "ifup"] {
-        assert!(
-            Command::new("sh")
-                .arg("/opt/hotplug")
-                .env("ACTION", event)
-                .env("INTERFACE", "gt0")
-                .env("GOFRO_NETWORK_COMMAND", "/bin/false")
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
     let pid = fs::read_to_string("/opt/client.pid").unwrap();
-    fs::write("/opt/relay", "").unwrap();
-    fs::write("/etc/gofro/relay-endpoint", "192.0.2.1:8443\n").unwrap();
     reconcile(state).unwrap();
     assert_eq!(pid, fs::read_to_string("/opt/client.pid").unwrap());
-    assert!(!Path::new("/opt/relay").exists());
-    assert!(!Path::new("/etc/gofro/relay-endpoint").exists());
     // At boot a missing uplink must not prevent policy/DNS reconciliation.
     // The existing saved profile may start offline, then reconnect in place.
     let nft = |command: &str| {
@@ -572,8 +505,7 @@ fn core_transport_lifecycle() {
     assert!(network::service_active("gt0").unwrap());
     assert_eq!(network::core_status().unwrap().connected, 0);
     let offline = crate::api::load_status(state).unwrap();
-    assert!(!offline.core_only);
-    assert!(offline.peer.unwrap().latest_handshake.is_none());
+    assert!(offline.authenticated_age_seconds.is_none());
     assert!(!state.routing_degraded.load(Ordering::Relaxed));
     let pid = fs::read_to_string("/opt/client.pid").unwrap();
     nft("delete table inet offline");
@@ -591,7 +523,7 @@ fn core_transport_lifecycle() {
         port: 22,
         host_key: crate::managed::tests::KEY.into(),
     });
-    state.config.lock().unwrap().servers[1] = managed.clone();
+    state.config.lock().unwrap().servers[0] = managed.clone();
     let offer = fs::read_to_string("/opt/keys/client-3.json").unwrap();
     let guest = fs::read_to_string("/opt/keys/client-4.json").unwrap();
     assert!(renew_core(state, &managed, &guest).is_err());
@@ -601,35 +533,16 @@ fn core_transport_lifecycle() {
     connected();
     assert_ne!(pid, fs::read_to_string("/opt/client.pid").unwrap());
     let saved = crate::config::load(&state.config_path).unwrap();
-    assert_eq!(
-        saved.servers[1].client_tunnel_address.as_deref(),
-        Some("10.202.0.3/32")
-    );
-    assert_eq!(saved.servers[1].public_key, core.public_key);
-    assert!(saved.servers[1].management.is_some());
+    assert_eq!(saved.servers[0].core.id, 3);
+    assert_eq!(saved.servers[0].public_key, core.public_key);
+    assert!(saved.servers[0].management.is_some());
     assert!(renew_core(state, &managed, &offer).is_err());
     assert!(import_server(state, "Guest".into(), guest).is_err());
-    select_server(state, &old.public_key).unwrap();
-    assert!(wg() && Path::new("/opt/relay").exists());
-    assert!(network::core_status().is_none());
-    select_server(state, &core.public_key).unwrap();
-    connected();
     set_mode(state, false).unwrap();
     assert!(!network::service_active("gt0").unwrap());
     assert!(!Path::new("/tmp/gofro-core/client.json").exists());
     assert!(dataplane::is_installed());
 
-    // Test a fresh Core-only installation without the legacy service, keys
-    // or netifd. All paths are private tmpfs fixtures in controller.sh.
-    fs::write("/etc/gofro/core-only", "gt0\n").unwrap();
-    // A legacy profile in a restored configuration cannot be selected,
-    // including while the VPN is disabled.
-    assert!(select_server(state, &old.public_key).is_err());
-    fs::rename("/etc/wireguard", "/etc/unused-wg").unwrap();
-    fs::rename("/etc/init.d/gofro-relay", "/etc/unused-relay").unwrap();
-    for cmd in ["/opt/ifup", "/opt/ifdown", "/opt/wg"] {
-        fs::write(cmd, "#!/bin/sh\ntouch /opt/legacy-called\nexit 1\n").unwrap();
-    }
     {
         let mut config = state.config.lock().unwrap();
         config.servers.clear();
@@ -638,9 +551,7 @@ fn core_transport_lifecycle() {
     }
     reconcile(state).unwrap();
     let fresh = crate::api::load_status(state).unwrap();
-    assert!(fresh.core_only && fresh.servers.is_empty() && fresh.core.is_none());
-    assert!(servers::upsert_server(state, old.clone()).is_err());
-    assert!(add_server(state, old.clone()).is_err());
+    assert!(fresh.servers.is_empty() && fresh.core.is_none());
     import_server(state, "Core".into(), profile).unwrap();
     fs::write("/opt/fail-start", "").unwrap();
     assert!(set_mode(state, true).is_err());
@@ -649,8 +560,8 @@ fn core_transport_lifecycle() {
     set_mode(state, true).unwrap();
     connected();
     let active = crate::api::load_status(state).unwrap();
-    assert!(active.core_only && active.core.unwrap().has_responsive_lane());
-    assert!(active.peer.unwrap().latest_handshake.is_some());
+    assert!(active.core.unwrap().has_responsive_lane());
+    assert!(active.authenticated_age_seconds.is_some());
     let pid = fs::read_to_string("/opt/client.pid").unwrap();
     // Drop the uplink without FIN/RST. The panel and installation health
     // check must stop reporting a handshake before the sockets time out.
@@ -667,24 +578,20 @@ fn core_transport_lifecycle() {
     assert!(stalled.tunnel_active && stalled.vpn_enabled);
     let lanes = stalled.core.unwrap();
     assert_eq!((lanes.connected, lanes.stalled), (4, 4));
-    assert!(stalled.peer.unwrap().handshake_age_seconds.is_none());
+    assert!(stalled.authenticated_age_seconds.is_none());
     nft("delete table inet stalled");
     network::confirm_core().unwrap();
     let restored = crate::api::load_status(state).unwrap();
-    assert!(restored.peer.unwrap().latest_handshake.is_some());
+    assert!(restored.authenticated_age_seconds.is_some());
     println!("PASS: Core status withdraws and restores authentication during a one-way outage");
     reconcile(state).unwrap();
-    assert!(network::start_and_select(state, &old).is_err());
     assert_eq!(pid, fs::read_to_string("/opt/client.pid").unwrap());
     connected();
     set_mode(state, false).unwrap();
     reconcile(state).unwrap();
     assert!(!network::service_active("gt0").unwrap());
-    assert!(!Path::new("/opt/legacy-called").exists());
-    assert!(!Path::new("/etc/wireguard").exists());
-    assert!(!Path::new("/etc/gofro/relay-endpoint").exists());
     assert!(dataplane::is_installed());
-    println!("PASS: Core-only boot, rollback, profile activation, reconcile and shutdown");
+    println!("PASS: Core boot, rollback, profile activation, reconcile and shutdown");
 }
 
 fn fixture_routing() -> RoutingConfig {
@@ -719,18 +626,14 @@ fn mutate(state: &AppState, operation: &str) -> Result<()> {
                 previous_public_key: first.public_key.clone(),
                 public_key: first.public_key,
                 name: first.name,
-                endpoint: "changed.example:8443".into(),
+                endpoint: first.endpoint,
                 emoji: None,
             },
         ),
         "import" => import_server(
             state,
             "Imported".into(),
-            format!(
-                "[Interface]\nPrivateKey = {}\nAddress = 10.202.0.5/32\nMTU = 1280\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\nEndpoint = changed.example:8443\nPersistentKeepalive = 10\n",
-                server('C').public_key,
-                first.public_key
-            ),
+            serde_json::to_string(&gofro_core::Profile::Client(first.core)).unwrap(),
         ),
         _ => panic!("unknown operation"),
     }
@@ -741,15 +644,7 @@ fn guard_failure_never_mutates_or_rolls_back_sibling_paths() {
     if run_in_child() {
         return;
     }
-    for operation in [
-        "mode",
-        "same-mode",
-        "routing",
-        "select",
-        "edit",
-        "import",
-        "delete",
-    ] {
+    for operation in ["mode", "same-mode", "routing", "select", "import", "delete"] {
         let fixture = Fixture::new();
         let state = &fixture.0;
         let before = fs::read(&state.config_path).unwrap();
@@ -762,7 +657,7 @@ fn guard_failure_never_mutates_or_rolls_back_sibling_paths() {
                     .unwrap()
                     .calls
                     .iter()
-                    .all(|step| matches!(*step, "snapshot" | "guard")),
+                    .all(|step| matches!(*step, "probe-core" | "guard")),
                 "{operation}"
             )
         });
@@ -779,7 +674,7 @@ fn failed_rollback_blocks_all_partial_requests_until_full_reconcile() {
     if run_in_child() {
         return;
     }
-    for (operation, step) in [("edit", "network"), ("routing", "policy")] {
+    for (operation, step) in [("select", "network"), ("routing", "policy")] {
         let fixture = Fixture::new();
         let state = &fixture.0;
         RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().failures.extend([step, step]));
@@ -828,14 +723,7 @@ fn failed_rollback_blocks_all_partial_requests_until_full_reconcile() {
             let runner = runner.as_ref().unwrap();
             assert_eq!(
                 runner.calls,
-                [
-                    "guard",
-                    "policy",
-                    "dns-cleanup",
-                    "network",
-                    "retire",
-                    "clear"
-                ]
+                ["guard", "policy", "dns-cleanup", "network", "clear"]
             );
             assert!(!runner.guarded);
         });
@@ -859,8 +747,6 @@ fn full_reconcile_publishes_saved_policy_before_network_and_stops_on_policy_fail
                 let mut fixture = Fixture::new();
                 let state = &mut fixture.0;
                 let directory = state.config_path.parent().unwrap();
-                let history = directory.join("routing-legacy.json");
-                fs::write(&history, b"legacy history").unwrap();
                 let database = directory.join("routing.sqlite");
                 let connection = rusqlite::Connection::open(&database).unwrap();
                 if populated {
@@ -905,7 +791,6 @@ fn full_reconcile_publishes_saved_policy_before_network_and_stops_on_policy_fail
                     assert!(runner.guarded);
                 });
                 assert!(state.routing_degraded.load(Ordering::Relaxed));
-                assert_eq!(fs::read(&history).unwrap(), b"legacy history");
                 assert_eq!(fs::read(&state.config_path).unwrap(), saved);
                 let published = failure == "network";
                 assert_eq!(
@@ -938,7 +823,7 @@ fn persistence_failure_rolls_back_every_live_server_path() {
     if run_in_child() {
         return;
     }
-    for operation in ["select", "edit", "import", "delete"] {
+    for operation in ["select", "import", "delete"] {
         let fixture = Fixture::new();
         let state = &fixture.0;
         let before = fs::read(&state.config_path).unwrap();
@@ -949,7 +834,14 @@ fn persistence_failure_rolls_back_every_live_server_path() {
             assert_eq!(
                 runner.calls,
                 [
-                    "snapshot", "guard", "network", "policy", "network", "policy", "clear"
+                    "probe-core",
+                    "guard",
+                    "network",
+                    "confirm-core",
+                    "policy",
+                    "network",
+                    "policy",
+                    "clear"
                 ],
                 "{operation}"
             );
@@ -1001,63 +893,24 @@ fn clear_failure_and_failed_startup_reconcile_latch_degraded() {
 }
 
 #[test]
-fn only_completed_full_reconcile_retires_legacy_history() {
+fn failed_reconcile_keeps_guard_and_blocks_partial_requests_until_retry() {
     if run_in_child() {
         return;
     }
     let fixture = Fixture::new();
     let state = &fixture.0;
-    let history = state
-        .config_path
-        .parent()
-        .unwrap()
-        .join("routing-legacy.json");
-    fs::write(&history, b"legacy history").unwrap();
     mutate(state, "same-mode").unwrap();
     mutate(state, "routing").unwrap();
     mutate(state, "edit").unwrap();
-    assert_eq!(fs::read(&history).unwrap(), b"legacy history");
-    for step in ["network", "policy", "retire"] {
+    for step in ["network", "policy", "clear"] {
         RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().failures.push_back(step));
         assert!(reconcile(state).is_err());
-        assert_eq!(fs::read(&history).unwrap(), b"legacy history");
         assert!(state.routing_degraded.load(Ordering::Relaxed));
         RUNNER.with_borrow(|runner| assert!(runner.as_ref().unwrap().guarded));
+        assert!(mutate(state, "same-mode").is_err());
     }
     reconcile(state).unwrap();
-    assert!(!history.exists());
     assert!(!state.routing_degraded.load(Ordering::Relaxed));
-    reconcile(state).unwrap(); // Missing history is already retired.
-    assert!(!state.routing_degraded.load(Ordering::Relaxed));
-}
-
-#[test]
-fn history_removal_error_keeps_guard_and_blocks_partial_requests() {
-    if run_in_child() {
-        return;
-    }
-    let fixture = Fixture::new();
-    let state = &fixture.0;
-    let history = state
-        .config_path
-        .parent()
-        .unwrap()
-        .join("routing-legacy.json");
-    fs::create_dir(&history).unwrap();
-    let error = reconcile(state).unwrap_err();
-    assert!(error.to_string().contains("failed to remove"));
-    assert!(history.is_dir());
-    assert!(state.routing_degraded.load(Ordering::Relaxed));
-    RUNNER.with_borrow(|runner| {
-        let runner = runner.as_ref().unwrap();
-        assert_eq!(
-            runner.calls,
-            ["guard", "policy", "dns-cleanup", "network", "retire"]
-        );
-        assert!(runner.guarded);
-    });
-    assert!(mutate(state, "same-mode").is_err());
-    fs::remove_dir(&history).unwrap();
     reconcile(state).unwrap();
     assert!(!state.routing_degraded.load(Ordering::Relaxed));
 }
@@ -1067,7 +920,7 @@ fn synchronous_mode_repairs_missed_hotplug_and_failure_retains_guard() {
     if run_in_child() {
         return;
     }
-    for operation in ["reconcile", "edit", "import", "select", "delete"] {
+    for operation in ["reconcile", "import", "select", "delete"] {
         let fixture = Fixture::new();
         let state = &fixture.0;
         let directory = state.config_path.parent().unwrap();

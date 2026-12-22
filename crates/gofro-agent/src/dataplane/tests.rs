@@ -37,7 +37,6 @@ fn warp_uses_the_existing_vpn_table_but_never_a_direct_or_stale_nat_exit() {
                 VpnEgress {
                     enabled,
                     warp_source: source,
-                    core: false,
                 },
                 &policy,
                 &[],
@@ -118,7 +117,6 @@ fn emit_dns_egress_fixtures() {
                 VpnEgress {
                     enabled,
                     warp_source,
-                    core: false,
                 },
                 &policy,
                 &[],
@@ -157,11 +155,10 @@ fn emit_warp_fixtures() {
     )
     .unwrap();
     assert!(policy.uses_warp());
-    for (name, enabled, first_target, core) in [
-        ("warp", true, RouteTarget::Warp, false),
-        ("warp-core", true, RouteTarget::Warp, true),
-        ("warp-off", false, RouteTarget::Warp, false),
-        ("warp-before", true, RouteTarget::Vpn, false),
+    for (name, enabled, first_target) in [
+        ("warp", true, RouteTarget::Warp),
+        ("warp-off", false, RouteTarget::Warp),
+        ("warp-before", true, RouteTarget::Vpn),
     ] {
         let mappings = [
             FakeMapping {
@@ -188,7 +185,6 @@ fn emit_warp_fixtures() {
                 VpnEgress {
                     enabled,
                     warp_source: Some("10.202.1.2".parse().unwrap()),
-                    core,
                 },
                 &policy,
                 &mappings,
@@ -252,7 +248,6 @@ fn full_exclusions_precede_all_policy_and_dns_redirect_but_preserve_dnat_and_vip
                 VpnEgress {
                     enabled,
                     warp_source: None,
-                    core: false,
                 },
                 &policy,
                 &[mapping],
@@ -292,7 +287,7 @@ fn full_exclusions_precede_all_policy_and_dns_redirect_but_preserve_dnat_and_vip
             if enabled {
                 for (incoming, outgoing) in [("br-home", "gt0"), ("gt0", "br-home")] {
                     assert!(script.contains(&format!(
-                        "meta nfproto ipv4 iifname \"{incoming}\" oifname \"{outgoing}\" tcp flags & (syn | rst) == syn tcp option maxseg size > 1240 tcp option maxseg size set 1240"
+                        "meta nfproto ipv4 iifname \"{incoming}\" oifname \"{outgoing}\" tcp flags & (syn | rst) == syn tcp option maxseg size > 1460 tcp option maxseg size set 1460"
                     )));
                 }
             }
@@ -709,6 +704,13 @@ fn reclassifies_original_packets_without_clobbering_foreign_marks() {
 fn emit_netns_fixtures() {
     let directory = env::var("GOFRO_NFT_FIXTURE_DIR")
         .expect("GOFRO_NFT_FIXTURE_DIR is required for fixture emission");
+    // Both DNS tests start the real agent. Give it a complete disposable
+    // profile so startup reaches the injected mode failure in the test.
+    fs::write(
+        format!("{directory}/dns-server.json"),
+        serde_json::to_vec(&crate::config::test_server('a')).unwrap(),
+    )
+    .unwrap();
     let policy = RoutingPolicy::compile(
         RoutingConfig {
             domain_rules: vec![],
@@ -764,7 +766,6 @@ fn emit_netns_fixtures() {
                 VpnEgress {
                     enabled: true,
                     warp_source: None,
-                    core: false,
                 },
                 &policy,
                 &mappings,

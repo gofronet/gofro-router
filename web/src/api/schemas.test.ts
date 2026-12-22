@@ -7,14 +7,12 @@ import {
 
 declare function test(name: string, run: () => void): void;
 
-test("Core status accepts old agents, preserves counters and excludes credentials", () => {
+test("Core status preserves counters and excludes credentials", () => {
   const server = { name: "Home", endpoint: "192.0.2.1:443", public_key: "core:example", managed: true };
-  assert.equal(serverSchema.parse(server).core, undefined);
-  assert.deepEqual(serverSchema.parse({ ...server, core: true, identity: { private_key: "secret" } }), { ...server, core: true });
-  const counters = { connected: 8, sessions: 16, dropped: 0 };
-  assert.equal(statusSchema.shape.core_only.parse(undefined), false);
-  assert.equal(statusSchema.shape.core_only.parse(true), true);
-  assert.equal(statusSchema.shape.core_only.safeParse("false").success, false);
+  assert.deepEqual(serverSchema.parse({ ...server, identity: { private_key: "secret" } }), server);
+  const counters = { rx_bytes: 4096, tx_bytes: 1024, connected: 8, sessions: 16, dropped: 0 };
+  assert.equal(statusSchema.shape.authenticated_age_seconds.parse(null), null);
+  assert.equal(statusSchema.shape.authenticated_age_seconds.safeParse(-1).success, false);
   assert.equal(statusSchema.shape.core.parse(undefined), undefined);
   assert.deepEqual(statusSchema.shape.core.parse({ ...counters, revision: 1 }), counters);
   const detailed = { ...counters, stalled: 1, dropped: 10, dropped_invalid: 1, dropped_offline: 2, dropped_queue: 3, dropped_early: 4, ecn_marked: 5 };
@@ -61,7 +59,6 @@ test("rule input schemas reuse name validation while legacy read schemas stay pe
     assert.equal(routingConfigInputSchema.safeParse(legacy).success, false);
     assert.equal(routingConfigSchema.parse(legacy).domain_rules[0].name, name);
   }
-  assert.equal(serverSchema.parse({ name: "Legacy", endpoint: "[2606:4700:4700::1111]:8443", public_key: "key", managed: false }).endpoint, "[2606:4700:4700::1111]:8443");
 });
 
 test("VPS input admits only canonical public IPv4", () => {
