@@ -363,6 +363,7 @@ fn prepare_core_dir() -> Result<bool> {
 }
 
 pub(crate) fn probe_core(client: &gofro_core::Client) -> Result<()> {
+    crate::resources::require_core_memory()?;
     prepare_core_dir()?;
     let path = Path::new(CORE_DIR).join("probe.json");
     let profile = serde_json::to_vec(&gofro_core::Profile::Client(client.clone()))?;

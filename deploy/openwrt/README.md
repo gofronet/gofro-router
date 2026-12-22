@@ -20,9 +20,11 @@ MIPS, big-endian ARM, LoongArch, and PowerPC builds are not published because
 their OpenWrt ABI is not covered by a qualified Rust 1.99 target. The installer
 rejects an unsupported ABI before changing the router.
 
-The compact profile targets routers with at least 64 MiB RAM (48 MiB reported
-as `MemTotal`) and
-a validated OpenWrt logical `lan`, with a primary IPv4 address and a device
+The WireGuard installation requires at least 64 MiB RAM (48 MiB reported
+as `MemTotal`). **Core requires at least 80 MiB visible to OpenWrt**
+(`MemTotal` of 81920 kB or more). Use a router with at least 128 MiB of
+physical RAM for Core. All installations require a validated OpenWrt logical
+`lan`, with a primary IPv4 address and a device
 separate from WAN/WAN6 (including bridge members). Its firewall zone must belong
 exclusively to logical `lan`, without extra device/subnet membership. A custom
 unique zone name is allowed; the literal zone name `lan` is not required, and
@@ -59,8 +61,11 @@ Core runs as a separate process. With the compact profile or less than 192 MiB
 `MemTotal` it uses four TLS connections, one TUN queue and up to 256 queued
 datagrams per connection. Larger routers use eight connections, two TUN queues
 and up to 2048 datagrams per connection. Include kernel socket buffers and both
-processes in the RAM budget. Compact Core still needs hardware qualification
-on 64 MiB routers.
+processes in the RAM budget. Allow headroom for `nft` to load the full policy
+while Core is running. On OpenWrt 25.12.0 x86-64 in KVM, the kernel killed
+`nft` at 74992 kB `MemTotal` during a switch. Core-only installation, profile
+import, managed Core setup and activation check the 80 MiB threshold first.
+The standard WireGuard install and update retain the 48 MiB threshold.
 
 Devices reporting less than 96 MiB `MemTotal` automatically use **compact**:
 one async worker, up to 16 blocking threads, 256 KiB worker stacks, eight DNS

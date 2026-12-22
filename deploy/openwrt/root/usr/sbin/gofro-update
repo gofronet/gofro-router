@@ -168,6 +168,9 @@ MEMORY_KIB="$(awk '$1 == "MemTotal:" { print $2; exit }' /proc/meminfo)" || die 
 enough_memory "$MEMORY_KIB" || die 'at least 48 MiB RAM must be visible to OpenWrt (64 MiB device)'
 
 if [ "$mode" = install ]; then
+	if [ "$setup_arg" = --core-only ] || [ -e /etc/gofro/core-only ]; then
+		[ "$MEMORY_KIB" -ge 81920 ] || die 'Gofro Core requires at least 80 MiB RAM visible to OpenWrt'
+	fi
 	[ ! -e /etc/gofro/version ] || [ -s /etc/gofro/install-pending ] || die 'Gofro is already installed'
 else
 	[ -s "$KEY" ] || die 'update public key is missing'
