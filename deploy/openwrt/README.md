@@ -4,10 +4,10 @@ Gofro installs on official OpenWrt 25.12 without replacing the firmware. It is
 not tied to a router vendor or model: the bootstrap selects a signed static
 bundle from OpenWrt's `DISTRIB_ARCH`.
 
-This describes the Core candidate, v0.6.0. The published signed v0.5.23 release
-remains the immutable, pinned baseline; new changes require a new candidate
-artifact. Download links select the published Latest, not unshipped workspace
-changes.
+Gofro Core requires v0.6.0 or later on both the router and the VPS. Download
+links select the published Latest. Check the version before migrating a working
+tunnel. See [release qualification](../../RELEASING.md) for staging unpublished
+packages and testing upgrades from pinned releases.
 
 Release bundles cover these OpenWrt package ABIs:
 
