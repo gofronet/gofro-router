@@ -253,7 +253,7 @@ manifest and archive checksum, switches the version atomically, and rolls back
 when the new agent fails its health check. Firmware and kernel upgrades remain
 separate OpenWrt `sysupgrade` operations.
 
-Use **Panel -> Check for updates** in the new UI. Before installation/activation,
+Use **Settings -> Gofro updates -> Check for updates** in the new UI. Before installation/activation,
 the user must disable both software and hardware flow offloading in OpenWrt;
 the helper refuses enabled offloading without modifying it. Existing network
 settings are preserved; only attested Gofro-owned v0.5.15 state is migrated.

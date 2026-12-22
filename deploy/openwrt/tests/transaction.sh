@@ -228,6 +228,23 @@ grep -Eq '^apk:add .*kmod-tun' "$FS/commands"
 core_only_check
 [ "$(cat "$FS/etc/gofro/version")" = 0.5.16 ]
 printf 'PASS Core-only bootstrap installs TUN without WireGuard keys, packages, netifd or relay files\n'
+for marker in current openwrt-owned-v16 version; do
+	fresh "core-only-conflict-$marker"
+	case "$marker" in
+		current)
+			mkdir -p "$FS/usr/lib/gofro"
+			ln -s releases/missing "$FS/usr/lib/gofro/current" ;;
+		openwrt-owned-v16) : > "$FS/etc/gofro/openwrt-owned-v16" ;;
+		version)
+			printf '0.5.15\n' > "$FS/etc/gofro/version"
+			printf '0.5.15\n' > "$FS/etc/gofro/install-pending" ;;
+	esac
+	fails sh "$FS/bundle/install.sh" --core-only
+	grep -Fq 'requires a fresh installation' "$FS/output"
+	[ ! -e "$FS/etc/gofro/core-only" ]
+	if grep -Eq '^apk:|^uci:commit ' "$FS/commands"; then exit 1; fi
+done
+printf 'PASS Core-only refuses each existing installation marker before package or UCI changes\n'
 fresh core-only-pre-setup
 rm "$FS/bundle/root/usr/bin/gofro-relay" "$FS/bundle/root/etc/init.d/gofro-relay" "$FS/bin/wg"
 : > "$FS/kill-after-current"

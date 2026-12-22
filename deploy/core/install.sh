@@ -80,7 +80,8 @@ stage=$(mktemp -d "$root/release.XXXXXXXX")
 forward=/etc/sysctl.d/90-gofro-core.conf
 changed_forward=false
 created=()
-# shellcheck disable=SC2329
+# The EXIT trap calls this on both successful and failed activations.
+# shellcheck disable=SC2317,SC2329
 cleanup() {
     if [[ $(readlink "$root/current" || :) != "${stage##*/}" ]]; then
         rm -rf -- "$stage"

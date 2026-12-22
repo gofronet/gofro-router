@@ -240,7 +240,7 @@ DNS cleanup runs after enforcement is published. Its legacy-flow cleanup uses
 current LAN addresses (IPv4 and IPv6, including link-local, ULA and GUA), never
 client discovery/ARP. At early boot, a successful validated `ip -j link show`
 dump can prove the LAN device is absent. Marked-flow cleanup still runs; only
-address-based legacy cleanup is deferred until the device exists. Thus START=8
+address-based legacy cleanup is deferred until the device exists. Thus START=08
 pending recovery can finish before LAN creation with the guard armed. Genuine
 netlink/cleanup errors fail the operation rather than masquerading as zero
 matches. No whole-conntrack flush is used.
@@ -310,7 +310,7 @@ also requires coordinated maintenance before WAN forwarding resumes.
 a fake reload command. `tests/exclusions-netns.sh` exercises actual nft,
 conntrack and dual-stack packets in disposable Linux network namespaces.
 `tests/lifecycle-netns.sh` reads the exact v17 init from git commit `5132a7a`
-and exercises it with the new guard, pending START=8 recovery before LAN exists,
+and exercises it with the new guard, pending START=08 recovery before LAN exists,
 and a committed-record reload failure/retry against native dnsmasq.
 `tests/dns-netns.sh` retains all existing production-agent DNS, panel/LuCI and
 VIP checks and verifies the new shell-owned sets independently.

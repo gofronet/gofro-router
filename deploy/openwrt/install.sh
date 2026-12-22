@@ -439,8 +439,9 @@ if [ -e /etc/gofro/core-only ]; then
 	[ "$(cat /etc/gofro/core-only)" = gt0 ] || die 'invalid Core installation marker'
 	core_only=1
 elif [ "$core_only" = 1 ]; then
-	[ ! -L "$CURRENT" ] && [ ! -e /etc/gofro/openwrt-owned-v16 ] && [ ! -e /etc/gofro/version ] || die '--core-only requires a fresh installation'
-	core_only=1
+	if [ -L "$CURRENT" ] || [ -e /etc/gofro/openwrt-owned-v16 ] || [ -e /etc/gofro/version ]; then
+		die '--core-only requires a fresh installation'
+	fi
 fi
 if [ "$core_only" = 0 ]; then
 	[ "$(binary_version "$ROOTFS/usr/bin/gofro-relay")" = "$VERSION" ] || die 'gofro-relay version mismatch'

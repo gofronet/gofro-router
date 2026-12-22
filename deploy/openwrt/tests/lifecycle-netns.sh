@@ -104,7 +104,7 @@ esac
     record(state / "controller.json", '{"device_exclusions":[]}\n')
     print("PASS wrong FD8 refused; unlocked same inode fenced; competing writer cannot be bypassed", flush=True)
 
-    # Real START=8 recovery entrypoint, real old stop hook, current guard and
+    # Real START=08 recovery entrypoint, real old stop hook, current guard and
     # transaction restore. Only procd/ubus/reload boundaries are fixtures.
     (root / "config/dhcp").write_text("config dnsmasq\nconfig hostrecord 'operator'\n option name 'operator.test'\n option ip '192.0.2.9'\n")
     for package in ("network", "firewall"):
@@ -136,7 +136,7 @@ exec dnsmasq --no-resolv --no-hosts --bind-interfaces --listen-address=127.0.0.1
         run("conntrack", "-I", "-p", "udp", "-s", "192.168.7.2", "-d", "198.51.100.1", "--sport", str(sport),
             "--dport", str(port), "-r", "192.168.7.1", "-q", "192.168.7.2", "--reply-port-src", "5353",
             "--reply-port-dst", str(sport), "--dst-nat", "192.168.7.1", "-t", "600", "--mark", mark)
-    run("sh", "-c", '. "$1"; [ "$START" = 8 ]; boot', "sh", str(recovery), env=env | {"APP_ROOT": str(root / "app")})
+    run("sh", "-ec", '. "$1"; [ "$START" = 08 ]; boot', "sh", str(recovery), env=env | {"APP_ROOT": str(root / "app")})
     assert (root / "app/current").resolve() == previous
     assert (state / "update-restored").read_text().strip() == str(previous)
     assert (state / "version").read_text().strip() == "0.5.17"
@@ -148,7 +148,7 @@ exec dnsmasq --no-resolv --no-hosts --bind-interfaces --listen-address=127.0.0.1
     run("ip", "address", "add", "192.168.7.1/24", "dev", "br-lan")
     run("sh", guard, "boot", env=env)
     assert not run("conntrack", "-L", "-p", "udp", "--sport", "31003").strip()
-    print("PASS pending START8 recovery before LAN creation: old stop completes, guard retained, marked cleanup runs, legacy cleanup deferred until LAN exists", flush=True)
+    print("PASS pending S08 recovery before LAN creation: old stop completes, guard retained, marked cleanup runs, legacy cleanup deferred until LAN exists", flush=True)
 
     ip = script("bin/ip", "#!/bin/sh\necho 'netlink lookup failed' >&2\nexit 1\n")
     before_log = (root / "service-log").read_text()

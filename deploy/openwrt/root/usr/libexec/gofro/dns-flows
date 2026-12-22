@@ -28,7 +28,7 @@ for family in ipv4 ipv6; do
 	done
 done
 
-# START=8 recovery precedes LAN creation. A successful, validated full link
+# START=08 recovery precedes LAN creation. A successful, validated full link
 # dump proves absence; failed lookups/tools must never become an empty result.
 links="$(ip -j link show)" || die 'cannot inspect network devices'
 present="$(printf '%s' "$links" | jq -r --arg device "$device" '

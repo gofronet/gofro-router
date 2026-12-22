@@ -318,9 +318,9 @@ jobs:
           [[ -n $fingerprint && $("${agent[@]}") == "$fingerprint" ]]
           rm -rf "$security"
           # A real mTLS exchange also runs the target's CPU-specific crypto.
-          core=("target/openwrt/$TARGET/release/gofro-core")
-          if [[ -n $runner ]]; then core=("$runner" -cpu "$cpu" "${core[@]}"); fi
-          sudo bash deploy/core/tests/target.sh "${core[@]}"
+          core_runner=()
+          if [[ -n $runner ]]; then core_runner=("$runner" -cpu "$cpu"); fi
+          bash deploy/core/tests/ci.sh --target "target/openwrt/$TARGET/release/gofro-core" "${core_runner[@]}"
 
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
