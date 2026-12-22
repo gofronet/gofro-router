@@ -34,7 +34,15 @@ sudo env CORE_BIN="$CORE_BIN" TEST_PMTU=1 TEST_RELOAD=0 TCP_ECN=1 MIB=1 bash "$t
 sudo env CORE_BIN="$CORE_BIN" bash "$tests/install.sh"
 sudo env CORE_BIN="$CORE_BIN" AGENT_TEST="$stage/agent-test" bash "$tests/controller.sh"
 sudo env CORE_BIN="$CORE_BIN" unshare -nmpf --mount-proc bash -eu -c '
+    # On Ubuntu /etc/resolv.conf points into /run/systemd/resolve. Preserve
+    # the resolver fixture when hiding the host network namespaces and sockets.
+    resolver=$(readlink -f /etc/resolv.conf)
+    exec 3</etc/resolv.conf
     mount -t tmpfs -o mode=755 tmpfs /run
+    if [[ $resolver == /run/* ]]; then
+        install -Dm644 /proc/self/fd/3 "$resolver"
+    fi
+    exec 3<&-
     mkdir /run/netns
     bash "$1"
 ' bash "$stage/deploy/server/tests/warp-wireguard.sh"
