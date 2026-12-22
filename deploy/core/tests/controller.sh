@@ -123,6 +123,14 @@ chmod +x /opt/{uci,ifup,ifdown} /etc/init.d/*
 # Inspect procd arguments in the same private /tmp as the lifecycle test.
 install -d -m700 /tmp/gofro-core
 install -m600 /opt/keys/client-2.json /tmp/gofro-core/client.json
+# netifd entered the hotplug script before the Core profile was published,
+# but only reached the mode helper after publication.
+before=$(ip -4 rule show)
+for action in tunnel-down tunnel-up; do
+    GOFRO_HOTPLUG=1 /usr/libexec/gofro/mode "$action" br-lan 192.168.8.0/24
+done
+[[ $(ip -4 rule show) == "$before" ]]
+echo 'PASS: stale WireGuard events ignored under the mode lock after Core took over'
 args() { env VERIFY_CMD=1 MEMORY=standard "$@" /etc/init.d/gofro-core start; }
 [[ $(args ALGORITHM=bbr CHANNELS=16) == *'--queues 2 --lanes 16 --queue 2048 --offload --rate-mbps 935 --tcp-cc bbr' ]]
 [[ $(args MEMORY=compact ALGORITHM=system) == *'--queues 1 --lanes 4 --queue 256 --offload --rate-mbps 935' ]]

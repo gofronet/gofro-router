@@ -22,6 +22,6 @@ case "$ACTION" in
 		lan_device="$(printf '%s' "$snapshot" | jsonfilter -e '@.device')" || exit 1
 		lan_subnet="$(printf '%s' "$snapshot" | jsonfilter -e '@.subnet')" || exit 1
 		case "$ACTION" in ifup) mode_action=tunnel-up ;; ifdown) mode_action=tunnel-down ;; esac
-		"$mode_command" "$mode_action" "$lan_device" "$lan_subnet"
+		GOFRO_HOTPLUG=1 "$mode_command" "$mode_action" "$lan_device" "$lan_subnet"
 		;;
 esac

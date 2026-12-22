@@ -50,3 +50,36 @@ done
 if ACTION=ifup INTERFACE=gt0 DEVICE=gt0 NETWORK_FAIL=1 PATH="$TMP:$PATH" sh "$ROOT/deploy/openwrt/root/etc/hotplug.d/iface/90-gofro-route"; then exit 1; fi
 [ ! -s "$TMP/log" ]
 echo 'PASS hotplug uses shared ownership validation before mutation'
+
+# Simulate netifd holding FD9 for the first lock attempt. Only the controller
+# retries, and it must validate the route owner after the lock is acquired.
+cat > "$TMP/flock" <<'EOF'
+#!/bin/sh
+[ "$*" = '-n 9' ] || exit 2
+echo lock >> "$GOFRO_TEST_LOG"
+[ -e "$GOFRO_TEST_LOG.ready" ]
+EOF
+cat > "$TMP/sleep" <<'EOF'
+#!/bin/sh
+[ "$1" = 1 ] || exit 2
+echo retry >> "$GOFRO_TEST_LOG"
+: > "$GOFRO_TEST_LOG.ready"
+EOF
+chmod +x "$TMP/flock" "$TMP/sleep"
+for action in ifup ifdown; do
+	: > "$TMP/log"
+	if ACTION="$action" INTERFACE=gt0 DEVICE=gt0 PATH="$TMP:$PATH" sh "$ROOT/deploy/openwrt/root/etc/hotplug.d/iface/90-gofro-route" 2>/dev/null; then exit 1; fi
+	[ "$(cat "$TMP/log")" = lock ]
+done
+for action in vpn bypass tunnel-up; do
+	: > "$TMP/log"; rm -f "$TMP/log.ready"
+	PATH="$TMP:$PATH" sh "$GOFRO_MODE_COMMAND" "$action" br-home 192.168.44.0/24
+	[ "$(head -n 3 "$TMP/log")" = "$(printf 'lock\nretry\nlock')" ]
+	grep -Fxq 'route replace unreachable default table 100 metric 32767 proto 186' "$TMP/log"
+done
+grep -Fxq 'route replace default dev gt0 table 100 metric 10 proto 186' "$TMP/log"
+: > "$TMP/log"; rm -f "$TMP/log.ready"
+if ROUTES='default dev foreign scope link metric 10' PATH="$TMP:$PATH" sh "$GOFRO_MODE_COMMAND" tunnel-up br-home 192.168.44.0/24 2>/dev/null; then exit 1; fi
+grep -Fxq retry "$TMP/log"
+if grep -Eq '^(route replace|route del|rule add|rule del)' "$TMP/log"; then exit 1; fi
+echo 'PASS controller retries transient hotplug contention before validation; events do not queue'
