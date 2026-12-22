@@ -550,6 +550,9 @@ EOF
     kill -KILL "$router"
     wait "$router" || [[ $? == 137 ]]
     [[ -s $data/router ]]
+    # Keep the stale status in place, but never let ready() mistake it for
+    # a publication by the replacement process after it restores the route.
+    ln "$data/router" "$data/pre-crash"
     ip route show table 100 | grep 'unreachable default'
     if ip route get 198.51.100.2 from 192.168.50.2 iif home 2>/dev/null; then exit 1; fi
     ip route add blackhole default metric 10 proto static table 100
@@ -580,9 +583,10 @@ table inet startup {
 EOF
     start_router
     for _ in {1..60}; do
-        if [[ $(ip route show table 100) == *'default dev gt0'* ]]; then break; fi
+        if [[ ! $data/router -ef $data/pre-crash && $(ip route show table 100) == *'default dev gt0'* ]]; then break; fi
         sleep .1
     done
+    [[ ! $data/router -ef $data/pre-crash ]]
     ip route show table 100 | grep 'default dev gt0'
     ready
     requests=$(nft list counter inet startup requests | awk '/packets/ { print $2 }')

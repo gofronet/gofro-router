@@ -22,7 +22,20 @@ valid_subnet "$lan_subnet" || usage
 lock=${GOFRO_MODE_LOCK:-/var/lock/gofro-mode.lock}
 command -v flock >/dev/null 2>&1 || die 'flock is required (enabled in standard OpenWrt BusyBox)'
 exec 9>"$lock"
-flock -n 9 || die 'another routing operation is in progress'
+if ! flock -n 9; then
+	# netifd can still be finishing the old interface's ifdown when the
+	# controller publishes the new route. BusyBox flock has no -w option.
+	# Retry once before reading any state; never queue stale hotplug events.
+	case "${GOFRO_HOTPLUG:-}:$action" in
+		:vpn|:bypass|:tunnel-up) sleep 1; flock -n 9 || die 'another routing operation is in progress' ;;
+		*) die 'another routing operation is in progress' ;;
+	esac
+fi
+# Core may have taken over gt0 during hotplug's LAN lookup. Only the
+# controller can publish its route; a late WireGuard ifdown must leave it alone.
+if [ "${GOFRO_HOTPLUG:-}" = 1 ] && [ -e /tmp/gofro-core/client.json ]; then
+	exit 0
+fi
 
 normalize() { awk '{$1=$1; if (NF) print}'; }
 rules="$(ip -4 -N rule show)" || die 'cannot read IPv4 rules'
