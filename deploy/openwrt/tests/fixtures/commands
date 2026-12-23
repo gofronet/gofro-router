@@ -155,6 +155,10 @@ mv)
 		rm -f "$2"
 	fi
 	/bin/mv "$@"
+	if [ -e "$FS/kill-after-publish" ] && [ "${2:-}" = "$FS/usr/lib/gofro/releases/0.6.1" ]; then
+		kill -KILL "$PPID"
+		exit 1
+	fi
 	if [ -e "$FS/kill-after-current" ] && [ "${2:-}" = "$FS/usr/lib/gofro/current" ]; then
 		kill -KILL "$PPID"
 		exit 1

@@ -112,7 +112,7 @@ printf 'MemTotal: 81920 kB\n' > "$FS/proc/meminfo"
 GOFRO_STAGED_BUNDLE="$FS/bundle" sh "$FS/bundle/install.sh" > "$FS/output" 2>&1
 [ "$(cat "$FS/etc/gofro/version")" = 0.6.1 ]
 [ ! -d "$FS/bundle/root" ]
-grep -Fq "mv:$FS/bundle/root $FS/usr/lib/gofro/releases/.0.6.1." "$FS/commands"
+grep -Fxq "mv:$FS/bundle/root $FS/usr/lib/gofro/releases/0.6.1" "$FS/commands"
 printf 'PASS 80 MiB staging publishes the verified root by rename without a duplicate copy\n'
 fresh cross-filesystem-staging
 : > "$FS/staging-other-device"
@@ -170,6 +170,17 @@ for marker in current openwrt-owned-v16 version; do
 	if grep -Eq '^apk:|^uci:commit ' "$FS/commands"; then exit 1; fi
 done
 printf 'PASS Core refuses each existing installation marker before package or UCI changes\n'
+fresh core-pre-current
+: > "$FS/kill-after-publish"
+fails sh "$FS/bundle/install.sh"
+rm "$FS/kill-after-publish"
+rmdir "$FS/tmp/gofro-install.lock"
+[ ! -L "$FS/usr/lib/gofro/current" ]
+[ -f "$FS/usr/lib/gofro/releases/0.6.1/.gofro-installing" ]
+sh "$FS/bundle/install.sh" > "$FS/output" 2>&1
+[ ! -e "$FS/usr/lib/gofro/releases/0.6.1/.gofro-installing" ]
+core_check
+echo 'PASS interrupted fresh installation before current creation can be retried'
 fresh core-pre-setup
 : > "$FS/kill-after-current"
 fails sh "$FS/bundle/install.sh"
@@ -292,6 +303,70 @@ grep -Fq 'unexpected helper link' "$FS/output"
 [ "$(readlink "$FS/usr/libexec/gofro/direct")" = "$FS/bin/id" ]
 [ ! -s "$FS/services" ]
 echo 'PASS rollback cleanup protects the active release and installation leaves foreign links alone'
+upgrade preserve-foreign
+releases=$FS/usr/lib/gofro/releases
+for name in saved .123-backup 0.6.1 0.7.0; do
+	mkdir "$releases/$name"
+	printf '%s\n' keep > "$releases/$name/operator"
+done
+fails sh "$FS/bundle/install.sh" --update
+grep -q 'release path already exists' "$FS/output"
+[ ! -s "$FS/services" ] && [ "$(readlink "$FS/usr/lib/gofro/current")" = "$old" ]
+mv "$releases/0.6.1" "$releases/moved"
+sh "$FS/bundle/install.sh" --update > "$FS/output" 2>&1
+for name in saved .123-backup moved 0.7.0; do [ "$(cat "$releases/$name/operator")" = keep ]; done
+[ ! -e "$old" ] && [ "$(cat "$FS/etc/gofro/version")" = 0.6.1 ]
+echo 'PASS update removes only the superseded release and refuses an occupied destination'
+upgrade unconfirmed-rollback
+: > "$FS/kill-after-current"
+fails sh "$FS/bundle/install.sh" --update
+rm "$FS/kill-after-current"
+rmdir "$FS/tmp/gofro-install.lock"
+sh "$FS/etc/rc.d/S08gofro-recover" boot
+BAD_HEALTH=0.6.0; export BAD_HEALTH
+fails sh "$FS/etc/rc.d/S99gofro-finalize" boot
+unset BAD_HEALTH
+[ -f "$FS/etc/gofro/update-previous" ]
+[ -x "$FS/etc/gofro/update-0.6.1/restore" ]
+[ -x "$FS/usr/lib/gofro/releases/0.6.1/usr/bin/gofro-agent" ]
+sh "$FS/etc/rc.d/S99gofro-finalize" boot
+retry_after_rollback
+echo 'PASS unconfirmed rollback retains both releases and the snapshot until health recovers'
+upgrade before-activation
+: > "$FS/kill-after-publish"
+fails sh "$FS/bundle/install.sh" --update
+rm "$FS/kill-after-publish"
+rmdir "$FS/tmp/gofro-install.lock"
+[ "$(readlink "$FS/usr/lib/gofro/current")" = "$old" ]
+[ -s "$FS/etc/gofro/update-previous" ]
+sh "$FS/etc/init.d/gofro-recover" boot
+sh "$FS/etc/init.d/gofro-finalize" boot
+retry_after_rollback
+echo 'PASS interrupted update before activation restores the original service and permits retry'
+upgrade replaced-candidate
+: > "$FS/kill-after-current"
+fails sh "$FS/bundle/install.sh" --update
+rm "$FS/kill-after-current"
+rmdir "$FS/tmp/gofro-install.lock"
+sh "$FS/etc/rc.d/S08gofro-recover" boot
+candidate=$FS/usr/lib/gofro/releases/0.6.1
+mv "$candidate" "$FS/detached"
+mkdir "$candidate"
+echo keep > "$candidate/operator"
+sh "$FS/detached/etc/init.d/gofro-finalize" boot > "$FS/output" 2>&1
+grep -q 'unrecognized release path retained' "$FS/output"
+[ "$(cat "$candidate/operator")" = keep ]
+[ ! -e "$FS/etc/gofro/update-previous" ]
+core_check
+echo 'PASS rollback leaves an unrelated directory at the failed release path untouched'
+upgrade after-snapshot
+backup=$FS/etc/gofro/update-0.6.1
+"$FS/bundle/root/usr/libexec/gofro/transaction" snapshot "$backup"
+sh "$FS/bundle/install.sh" --update > "$FS/output" 2>&1
+[ "$(cat "$FS/etc/gofro/version")" = 0.6.1 ]
+set -- "$FS"/etc/gofro/abandoned.*/update-0.6.1/restore
+[ "$#" = 1 ] && [ -x "$1" ]
+echo 'PASS snapshot interrupted before writing the pending record retained separately on retry'
 upgrade bad-controller
 : > "$FS/reject-controller"
 fails sh "$FS/bundle/install.sh" --update

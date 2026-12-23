@@ -145,6 +145,8 @@ finish_rollback() {
 	[ "$2" = "$app_root/releases/${2##*/}" ]
 	[ -d "$2" ] && [ ! -L "$2" ] || exit 1
 	[ "$2" != "$app_root/releases/$failed" ]
+	[ "$0" = "$backup/restore" ] && [ ! -L "$0" ] || exit 1
+	candidate=$app_root/releases/$failed
 	for service in S08gofro-recover S99gofro-finalize; do
 		tmp=$rc/.$service.$$
 		[ -x "/etc/init.d/${service#S??}" ]
@@ -153,7 +155,14 @@ finish_rollback() {
 		mv -fT "$tmp" "$rc/$service"
 	done
 	sync
-	rm -rf "$app_root/releases/$failed"
+	# Snapshot copied this exact helper from the incoming root. Do not delete
+	# anything else that might now occupy the same release path.
+	if [ -d "$candidate" ] && [ ! -L "$candidate" ] &&
+		cmp -s "$0" "$candidate/usr/libexec/gofro/transaction"; then
+		rm -rf "$candidate"
+	elif [ -e "$candidate" ] || [ -L "$candidate" ]; then
+		echo "warning: unrecognized release path retained: $candidate" >&2
+	fi
 	rm -f "$state_dir/update-previous" "$state_dir/update-restored"
 	sync
 	rm -rf "$backup"

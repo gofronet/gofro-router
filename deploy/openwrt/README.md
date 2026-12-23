@@ -229,7 +229,10 @@ failed health check restores the previous release; an interrupted update is
 rolled back on boot. Direct and DNS cleanup follow the active release during
 both activation and recovery. Once the restored service passes its health
 check, the installer resets the boot links and removes the failed release
-to make room for a retry of the same version. The updater preserves OpenWrt
+to make room for a retry of the same version. It leaves unrelated directories
+in place. If an update stopped after creating a snapshot but before recording
+the transaction, a retry keeps the snapshot under `/etc/gofro/abandoned.*`.
+The updater preserves OpenWrt
 firmware and settings in `/etc/config/gofro` and `/etc/gofro`.
 
 The agent reports a failed routing configuration as HTTP `503` and retries

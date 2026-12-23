@@ -80,7 +80,7 @@ valid_version() {
 valid_release() {
 	case "$1" in "$RELEASES/"*) ;; *) return 1 ;; esac
 	version=${1#"$RELEASES/"}
-	valid_version "$version" && [ "$1" = "$RELEASES/$version" ] && [ -d "$1" ]
+	valid_version "$version" && [ "$1" = "$RELEASES/$version" ] && [ -d "$1" ] && [ ! -L "$1" ]
 }
 
 binary_version() {
@@ -287,16 +287,6 @@ enough_space() {
 	[ "$available" -ge "$((required + 512))" ]
 }
 
-prune_releases() {
-	[ -d "$RELEASES" ] || return 0
-	for old_release in "$RELEASES"/*; do
-		if [ "$old_release" = "$1" ] || { [ -n "$2" ] && [ "$old_release" = "$2" ]; }; then
-			continue
-		fi
-		rm -rf "$old_release"
-	done
-}
-
 [ "$(id -u)" = 0 ] || die 'run as root'
 [ -r /etc/openwrt_release ] || die 'OpenWrt is required'
 # shellcheck disable=SC1091
@@ -371,7 +361,11 @@ mkdir "$LOCK" 2>/dev/null || die 'another installation or update is running'
 LOCKED=1
 STATUS_FILE="$(mktemp /tmp/gofro-status.XXXXXX)"
 sh "$ROOTFS/usr/libexec/gofro/transaction" panel-check || die 'panel DNS ownership validation failed'
-rm -rf "$RELEASES"/.[0-9]* "$APP_ROOT"/current.new.*
+for abandoned in "$RELEASES"/.staging.*; do
+	if [ -d "$abandoned" ] && [ ! -L "$abandoned" ] && [ -f "$abandoned/.gofro-staging" ]; then
+		rm -rf "$abandoned"
+	fi
+done
 
 previous=
 if [ -L "$CURRENT" ]; then
@@ -416,6 +410,16 @@ if [ -s "$PENDING" ]; then
 		die 'pending rollback lacks Direct recovery'
 	fi
 	[ -d "$pending_backup" ] || die 'pending update is invalid'
+elif [ "$previous" != "$release" ] && { [ -e "$release" ] || [ -L "$release" ]; }; then
+	# A fresh install can lose power between publishing the directory and
+	# creating current. Only reclaim our own unpublished, marked tree.
+	if [ "$mode" = install ] && [ -z "$previous" ] && valid_release "$release" &&
+		[ -f "$release/.gofro-installing" ] && [ ! -L "$release/.gofro-installing" ] &&
+		[ "$(cat "$release/.gofro-installing")" = "$VERSION" ]; then
+		rm -rf "$release"
+	else
+		die "release path already exists: $release"
+	fi
 fi
 
 if [ "$mode" = update ]; then use_current_helpers; fi
@@ -433,12 +437,11 @@ if [ -n "$pending" ]; then
 	ROLLBACK=
 	die 'pending update was rolled back; retry the update'
 fi
-prune_releases "$previous" "$pending"
-
 [ "$previous" = "$release" ] || enough_space || die 'not enough persistent space for this release'
 
 if [ "$previous" = "$release" ]; then
 	if [ "$mode" = install ] && { [ ! -e /etc/gofro/version ] || [ -s /etc/gofro/install-pending ]; }; then
+		rm -f "$release/.gofro-installing"
 		link_runtime
 		"$RECOVER_INIT" enable
 		/etc/init.d/gofro-onboarding enable
@@ -477,24 +480,19 @@ if [ "$mode" = install ] && [ ! -e /etc/gofro/layout ]; then
 	mv -f /etc/gofro/layout.new /etc/gofro/layout
 	sync
 fi
-STAGING=$RELEASES/.$VERSION.$$
-rm -rf "$STAGING"
-if [ "$CONSUME_ROOT" = 1 ]; then
-	# The verified bootstrap already extracted on this filesystem: publish by
-	# rename without allocating a second persistent copy of the entire release.
-	mv "$ROOTFS" "$STAGING"
-else
-	mkdir "$STAGING"
-	cp -R "$ROOTFS/." "$STAGING/"
+# The bootstrap already extracted in its marked workspace on this filesystem.
+# Keep the root there until publication so even an interrupted download can
+# reclaim its space before the next extraction. Only manual installs need a copy.
+if [ "$CONSUME_ROOT" != 1 ]; then
+	STAGING="$(mktemp -d "$RELEASES/.staging.XXXXXX")"
+	: > "$STAGING/.gofro-staging"
+	cp -R "$ROOTFS" "$STAGING/root"
+	ROOTFS=$STAGING/root
 fi
-chmod 755 "$STAGING/usr/bin/gofro-agent" "$STAGING/usr/bin/gofro-core" \
-	"$STAGING/usr/sbin/gofro-setup" "$STAGING/usr/sbin/gofro-update" \
-	"$STAGING/usr/libexec/gofro/"* "$STAGING/etc/init.d/"* \
-	"$STAGING/etc/hotplug.d/iface/"*
-rm -rf "$release"
-mv "$STAGING" "$release"
-STAGING=
-ROOTFS=$release
+chmod 755 "$ROOTFS/usr/bin/gofro-agent" "$ROOTFS/usr/bin/gofro-core" \
+	"$ROOTFS/usr/sbin/gofro-setup" "$ROOTFS/usr/sbin/gofro-update" \
+	"$ROOTFS/usr/libexec/gofro/"* "$ROOTFS/etc/init.d/"* \
+	"$ROOTFS/etc/hotplug.d/iface/"*
 
 copy_default etc/config/gofro /etc/config/gofro 600
 copy_default etc/gofro/controller.json /etc/gofro/controller.json 600
@@ -504,7 +502,10 @@ if [ ! -e /etc/gofro/update-public.pem ]; then
 fi
 
 if [ "$mode" = install ]; then
+	printf '%s\n' "$VERSION" > "$ROOTFS/.gofro-installing"
+	mv "$ROOTFS" "$release"
 	switch_current "$release"
+	rm -f "$release/.gofro-installing"
 	link_runtime
 	"$RECOVER_INIT" enable
 	/etc/init.d/gofro-onboarding enable
@@ -517,9 +518,20 @@ if [ "$mode" = install ]; then
 fi
 
 BACKUP=/etc/gofro/update-$VERSION
+# No pending transaction exists here. A cut just after snapshot creation or
+# commit may have left its private copy behind. Retain it outside the retry path.
+if [ -d "$BACKUP" ] && [ ! -L "$BACKUP" ] && [ -f "$BACKUP/restore" ] &&
+	[ ! -L "$BACKUP/restore" ] && cmp -s "$ROOTFS/usr/libexec/gofro/transaction" "$BACKUP/restore"; then
+	saved="$(mktemp -d /etc/gofro/abandoned.XXXXXX)"
+	mv "$BACKUP" "$saved/"
+fi
 GOFRO_INTERFACE="$(uci -q get gofro.main.interface || echo gt0)" \
-	transaction snapshot "$BACKUP" || die 'cannot snapshot update state'
+	"$ROOTFS/usr/libexec/gofro/transaction" snapshot "$BACKUP" || die 'cannot snapshot update state'
 ROLLBACK=$previous
+# Keep the large tree in marked staging until recovery knows which release
+# to discard. A power cut must never strand a second copy on a small overlay.
+write_pending "$previous" "$BACKUP"
+mv "$ROOTFS" "$release"
 ln -sf "$release/etc/init.d/gofro-recover" "$RC_D/S08gofro-recover"
 ln -sf "$release/etc/init.d/gofro-finalize" "$RC_D/S99gofro-finalize"
 sync
@@ -529,7 +541,6 @@ if [ "$(readlink "$RC_D/S8gofro-recover" 2>/dev/null || :)" = ../init.d/gofro-re
 	rm -f "$RC_D/S8gofro-recover"
 fi
 rm -f "$RC_D/S89gofro-recover"
-write_pending "$previous" "$BACKUP"
 link_runtime
 /etc/init.d/gofro-agent stop || die 'cannot stop Gofro agent; update activation aborted'
 if [ -x /etc/init.d/gofro-core ]; then /etc/init.d/gofro-core stop || die 'cannot stop Gofro Core'; fi
@@ -539,7 +550,8 @@ if init_security && transaction panel-apply && configure_vpn_zone && restart_ser
 	clear_pending
 	ROLLBACK=
 	rm -rf "$BACKUP"
-	prune_releases "$release" ''
+	[ "$(readlink "$CURRENT")" = "$release" ] || die 'current release changed during update'
+	rm -rf "$previous"
 	echo "Gofro updated to $VERSION"
 	exit 0
 fi
