@@ -241,6 +241,9 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target/openwrt
+          # Vendored OpenSSL embeds its build time in the agent.
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")
+          export SOURCE_DATE_EPOCH
           # RISC-V musl defaults to a dynamically linked C runtime on some
           # toolchains. OpenWrt bundles must be self-contained on every ABI.
           export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
@@ -385,7 +388,7 @@ jobs:
             printf '%s\n' "$release_target" > "$bundle/TARGET"
             local members=(TARGET VERSION install.sh root update-public.pem)
             [[ $platform == server ]] || members+=(defaults)
-            tar -C "$bundle" --owner=0 --group=0 --numeric-owner \
+            tar -C "$bundle" --sort=name --owner=0 --group=0 --numeric-owner \
               --mtime="@$SOURCE_DATE_EPOCH" -czf "$DIST/$archive" \
               "${members[@]}"
             local sha

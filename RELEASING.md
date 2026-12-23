@@ -75,8 +75,10 @@ only its own run's immutable signed artifact and waits on the protected `release
 environment. Keep required reviewers enabled: signing approval is not publication
 approval. Before approving the publish job, compare version, full commit SHA and
 all 29 filename/SHA-256 pairs in this run's metadata with the hardware-qualified
-candidate (run ID/attempt naturally differ). Same source commit alone does not
-prove identical build bytes. If any hash differs, qualify this exact new artifact
+candidate (run ID/attempt naturally differ). The workflow uses the commit time
+for OpenSSL and archive entries and sorts TAR members by name. These measures
+reduce variation between builds; always compare the actual files.
+If any hash differs, qualify this exact new artifact
 before approval; if `main` advanced, build and qualify a new candidate. Never
 describe another commit or an unchecked rebuild as hardware-tested. This hash
 comparison and hardware gate are operator requirements, not automated assertions.
