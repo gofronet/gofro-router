@@ -110,7 +110,7 @@
                 echo "gofro dev shell — rust $(rustc --version | cut -d' ' -f2), bun $(bun --version)"
                 echo "  cargo test --workspace --locked"
                 echo "  cargo clippy --workspace --all-targets --locked -- -D warnings"
-                echo "  sh deploy/openwrt/tests/guard.sh"
+                echo "  sh deploy/openwrt/tests/direct.sh"
                 echo "  (cd web && bun install && bun run check && bun test && bun run build)"
               '';
             };

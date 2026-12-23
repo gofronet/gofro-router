@@ -29,13 +29,11 @@ done
 if uci -q get "network.$interface" >/dev/null || [ -e /sys/class/net/gt0 ]; then
 	die 'Gofro Core requires a free gt0'
 fi
-[ ! -e "$state_dir/guard-device" ] || [ -s "$marker" ] || die 'existing boot guard has no Gofro setup ownership marker'
 
 rollback() {
 	status=$?; trap - EXIT HUP INT TERM; set +e
-	# Keep ownership and the enabled boot guard so retry can finish partial writes.
+	# Preserve ownership for retry and return LAN forwarding to OpenWrt.
 	if [ "$status" != 0 ]; then
-		[ -s "$state_dir/guard-device" ] || echo 'warning: boot guard is not persisted; retry setup before relying on reboot protection' >&2
 		/etc/init.d/gofro-agent stop
 	fi
 	rmdir "$lock"
@@ -46,8 +44,7 @@ trap 'exit 1' HUP INT TERM
 
 mkdir -p "$state_dir"; chmod 700 "$state_dir"; umask 077
 printf '%s\n' "$interface" > "$marker.new"; mv -f "$marker.new" "$marker"; sync
-/etc/init.d/gofro-guard enable
-snapshot="$(/usr/libexec/gofro/guard prepare)"
+snapshot="$(/usr/libexec/gofro/direct prepare)"
 device="$(printf '%s' "$snapshot" | jsonfilter -e '@.device')"; subnet="$(printf '%s' "$snapshot" | jsonfilter -e '@.subnet')"
 /usr/libexec/gofro/mode check "$device" "$subnet"
 address="$(printf '%s' "$snapshot" | jsonfilter -e '@.address')"; zone="$(printf '%s' "$snapshot" | jsonfilter -e '@.zone')"

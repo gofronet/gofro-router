@@ -43,16 +43,16 @@ with tempfile.TemporaryDirectory(dir="/root") as tmp:
         path.write_text(text)
         path.chmod(0o600)
 
-    record(state / "guard-device", "br-lan\n")
+    record(state / "lan-device", "br-lan\n")
     record(state / "controller.json", '{"device_exclusions":[]}\n')
-    for name in ("guard", "dns-flows"):
+    for name in ("direct", "dns-flows"):
         (root / "helpers" / name).symlink_to(source / "usr/libexec/gofro" / name)
     script("helpers/network", '#!/bin/sh\nprintf \'{"device":"br-lan","address":"192.168.7.1","subnet":"192.168.7.0/24"}\\n\'\n')
     script("helpers/mode", '#!/bin/sh\n[ "$*" = "check br-lan 192.168.7.0/24" ]\n')
     script("bin/ubus", '#!/bin/sh\n[ "$*" = \'call service list {"name":"gofro-agent"}\' ] || exit 1\nprintf \'{"gofro-agent":{"instances":{}}}\\n\'\n')
     native_uci = shutil.which("uci")
     script("bin/uci", f'#!/bin/sh\nexec "{native_uci}" -c "{root / "config"}" -t "{root / "delta"}" "$@"\n')
-    env = dict(os.environ, GOFRO_GUARD_DIR=str(state), STATE_DIR=str(state),
+    env = dict(os.environ, GOFRO_STATE_DIR=str(state), STATE_DIR=str(state),
                GOFRO_HELPERS=str(root / "helpers"), GOFRO_MODE_LOCK=str(root / "mode.lock"),
                PATH=f"{root / 'bin'}:{os.environ['PATH']}")
     env.pop("GOFRO_APPLY_LOCK_FD", None)
@@ -66,7 +66,7 @@ config_get() {{ case "$1" in interface) interface=gt0 ;; memory_profile) memory_
 procd_open_instance() {{ :; }}
 procd_set_param() {{ :; }}
 procd_append_param() {{ :; }}
-fenced() {{ (exec 7>>"$GOFRO_GUARD_DIR/apply.lock"; ! flock -n 7); }}
+fenced() {{ (exec 7>>"$GOFRO_STATE_DIR/apply.lock"; ! flock -n 7); }}
 procd_close_instance() {{ fenced; }}
 case "$1" in
  start) action=start; start_service ;;
@@ -74,31 +74,22 @@ case "$1" in
  enable|disable) echo "$1" >> "{root / 'service-log'}" ;;
  *) exit 2 ;;
 esac
-(exec 7>>"$GOFRO_GUARD_DIR/apply.lock"; flock -n 7)
+(exec 7>>"$GOFRO_STATE_DIR/apply.lock"; flock -n 7)
 ''')
+    run("nft", "add", "table", "inet", "gofro_guard")
+    run("nft", "add", "table", "inet", "fw4")
     for action in ("start", "stop", "stop"):
         run("sh", str(agent), action, env=env)
-    chain = run("nft", "-s", "list", "chain", "inet", "gofro_guard", "gofro_guard")
-    assert 'iifname "br-lan" oifname != "br-lan" drop' in chain and "ether" not in chain
+        assert run("nft", "list", "tables").strip() == "table inet fw4"
     print("PASS agent start/stop: no deadlock, parent holds the lock until release", flush=True)
 
-    # Wrong descriptors are refused; same-inode unlocked descriptors acquire
-    # the lock, and never bypass a competing writer's separate description.
-    guard = str(root / "helpers/guard")
-    record(state / "controller.json", '{"device_exclusions":["02:00:00:00:00:01"]}\n')
-    run("sh", "-c", 'exec 8>"$1"; sh "$2" stop', "sh", str(root / "wrong"), guard, env=env, ok=False)
-    assert run("nft", "-s", "list", "chain", "inet", "gofro_guard", "gofro_guard") == chain
-    record(state / "controller.json", '{"device_exclusions":[]}\n')
-    run("sh", "-c", 'exec 8>>"$1/apply.lock"; sh "$2" stop; (exec 7>>"$1/apply.lock"; ! flock -n 7)',
-        "sh", str(state), guard, env=env)
-    record(state / "controller.json", '{"device_exclusions":["02:00:00:00:00:01"]}\n')
-    run("sh", "-c", 'exec 7>>"$1/apply.lock"; flock 7; exec 8>>"$1/apply.lock"; sh "$2" stop',
-        "sh", str(state), guard, env=env, ok=False)
-    assert run("nft", "-s", "list", "chain", "inet", "gofro_guard", "gofro_guard") == chain
-    record(state / "controller.json", '{"device_exclusions":[]}\n')
-    print("PASS wrong FD8 refused; unlocked same inode fenced; competing writer cannot be bypassed", flush=True)
+    direct = str(root / "helpers/direct")
+    record(state / "controller.json", '{"malformed":')
+    run("sh", direct, "stop", env=env)
+    assert run("nft", "list", "tables").strip() == "table inet fw4"
+    print("PASS Direct recovery independent of the controller parser", flush=True)
 
-    # Real START=08 recovery entrypoint, stop hook, current guard and
+    # Real START=08 recovery entrypoint, stop hook, Direct cleanup and
     # transaction restore. Only procd/ubus/reload boundaries are fixtures.
     (root / "config/dhcp").write_text("config dnsmasq\nconfig hostrecord 'operator'\n option name 'operator.test'\n option ip '192.0.2.9'\n")
     for package in ("network", "firewall"):
@@ -134,23 +125,23 @@ exec dnsmasq --no-resolv --no-hosts --bind-interfaces --listen-address=127.0.0.1
     assert (state / "update-restored").read_text().strip() == str(previous)
     assert (state / "version").read_text().strip() == "0.6.0"
     assert "disable" not in (root / "service-log").read_text()
-    assert run("nft", "-s", "list", "chain", "inet", "gofro_guard", "gofro_guard") == chain
+    assert run("nft", "list", "tables").strip() == "table inet fw4"
     for sport, present in ((31001, False), (31002, True), (31003, True)):
         assert bool(run("conntrack", "-L", "-p", "udp", "--sport", str(sport)).strip()) == present
     run("ip", "link", "add", "br-lan", "type", "dummy")
     run("ip", "address", "add", "192.168.7.1/24", "dev", "br-lan")
-    run("sh", guard, "boot", env=env)
+    run("sh", direct, "stop", env=env)
     assert not run("conntrack", "-L", "-p", "udp", "--sport", "31003").strip()
-    print("PASS pending S08 recovery before LAN creation: old stop completes, guard retained, marked cleanup runs, legacy cleanup deferred until LAN exists", flush=True)
+    print("PASS pending S08 recovery before LAN creation: native routing, marked cleanup runs, legacy cleanup deferred until LAN exists", flush=True)
 
     ip = script("bin/ip", "#!/bin/sh\necho 'netlink lookup failed' >&2\nexit 1\n")
     before_log = (root / "service-log").read_text()
     run("sh", str(agent), "stop", env=env, ok=False)
-    assert (root / "service-log").read_text() == before_log  # no procd kill after failed cleanup
+    assert (root / "service-log").read_text() == before_log + "kill\n"
     ip.write_text('#!/bin/sh\nprintf \'[{"ifname":null}]\\n\'\n')
-    run("sh", guard, "stop", env=env, ok=False)
+    run("sh", direct, "stop", env=env, ok=False)
     ip.write_text('#!/bin/sh\nif [ "$*" = "-j link show" ]; then printf \'[{"ifname":"br-lan"}]\\n\'; else exit 1; fi\n')
-    run("sh", guard, "stop", env=env, ok=False)
+    run("sh", direct, "stop", env=env, ok=False)
     ip.unlink()
     print("PASS link lookup failure, malformed dump and present-device address failure remain fatal", flush=True)
 

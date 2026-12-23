@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# Started by the controller after the routing guard is in place.
+# Started by the controller while LAN forwarding uses Direct.
 # shellcheck disable=SC2034,SC3043
 
 USE_PROCD=1

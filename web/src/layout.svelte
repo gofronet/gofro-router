@@ -108,7 +108,7 @@
     {/if}
     {#if !(management && app.warningServerKey === route.search.server)}<OperationWarning />{/if}
     {#if status.routing.degraded}
-      <div class="notice error" role="alert">Не удалось восстановить маршрутизацию. Сохранённые правила могут не соответствовать действующим. Повторно сохраните правила.</div>
+      <div class="notice error" role="alert">Не удалось применить правила. Трафик идёт напрямую через провайдера. Роутер повторит попытку автоматически.</div>
     {/if}
     {@render children()}
   {/if}

@@ -419,7 +419,11 @@ pub(crate) fn load_status(state: &AppState) -> Result<AgentStatus> {
         .flatten();
     let authenticated_age_seconds = core
         .as_ref()
-        .filter(|s| s.has_responsive_lane())
+        .filter(|s| {
+            s.has_responsive_lane()
+                && state.fake_dns.paths().0
+                && dataplane::policy_live(&state.lan)
+        })
         .map(|s| s.updated.saturating_sub(s.last_authenticated));
     let (stats, history) = state
         .stats

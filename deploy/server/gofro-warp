@@ -262,11 +262,19 @@ watch() {
   ip link show dev "$UPLINK" >/dev/null
   # The client may recreate its TUN during reconnection.
   while [[ -f $STATE/enabled ]]; do
-    if ip -4 -o addr show dev CloudflareWARP 2>/dev/null | grep -q ' inet '; then
+    if ip -4 -o addr show dev CloudflareWARP 2>/dev/null | grep ' inet ' >/dev/null; then
       ip route replace default dev CloudflareWARP table "$TABLE" metric 10
     fi
     sleep 2
   done
+}
+
+connected_exit() {
+  # Read both producers to EOF. With pipefail, grep -q can turn a valid
+  # match into a failure when ip is still writing a large route table.
+  ip -n "$NS" route show table "$TABLE" | grep '^default dev CloudflareWARP ' >/dev/null &&
+    ip netns exec "$NS" curl -4 --noproxy '*' --interface CloudflareWARP -fsS --max-time 4 \
+      https://1.1.1.1/cdn-cgi/trace 2>/dev/null | grep -E '^warp=(on|plus)$' >/dev/null
 }
 
 status() {
@@ -275,10 +283,7 @@ status() {
     read_network
     if [[ -x /bin/warp-svc && -f $STATE/registered ]]; then installed=true; fi
     if [[ -f $STATE/enabled ]]; then enabled=true; fi
-    if $installed && $enabled && systemctl is-active --quiet gofro-warp.service &&
-       ip -n "$NS" route show table "$TABLE" | grep -q '^default dev CloudflareWARP ' &&
-       ip netns exec "$NS" curl -4 --noproxy '*' --interface 'CloudflareWARP' -fsS --max-time 4 \
-         https://1.1.1.1/cdn-cgi/trace 2>/dev/null | grep -Eq '^warp=(on|plus)$'; then
+    if $installed && $enabled && systemctl is-active --quiet gofro-warp.service && connected_exit; then
       connected=true
     fi
   fi

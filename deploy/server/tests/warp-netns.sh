@@ -42,7 +42,6 @@ ip -n "$c" route add default via 192.168.50.1
 ip -n "$r" route add default via 192.0.2.2
 ip -n "$r" rule add pref 80 fwmark 0x10000/0x30000 lookup main
 ip -n "$r" rule add pref 81 fwmark 0x20000/0x30000 lookup 100
-ip -n "$r" route add unreachable default table 100 metric 32767
 ip -n "$r" route add default via 10.202.0.1 dev gt0 table 100 metric 10
 ip -n "$s" route add default via 203.0.113.2
 # A veth pair simulates the server TUN in this test.
@@ -60,6 +59,7 @@ table ip fw4_simulation {
 }
 EOF
 ip netns exec "$r" nft -f "$FIXTURES/warp.nft"
+ip netns exec "$r" nft -f "$FIXTURES/live.nft"
 
 ip netns exec "$t" python3 -u - <<'PY' &
 import json, socket, threading
@@ -88,10 +88,12 @@ while True:
 PY
 server_pid=$!
 
-python3 - "$c" "$r" "$s" "$w" "$FIXTURES" <<'PY'
+python3 - "$c" "$r" "$s" "$w" "$FIXTURES" "$ROOT/deploy/openwrt/root/usr/libexec/gofro" <<'PY'
 import atexit, json, os, pathlib, socket, subprocess, sys, time
-c, r, s, w, fixtures = sys.argv[1:]
+c, r, s, w, fixtures, helpers = sys.argv[1:]
 def run(ns, *args): return subprocess.check_output(["ip", "netns", "exec", ns, *args], text=True)
+def load(name):
+    run(r,"nft","-f",str(pathlib.Path(fixtures)/(name+".nft")))
 if os.environ.get("GOFRO_WARP_TRACE"):
     logs=[]
     for ns in (c,r,s,w):
@@ -120,7 +122,8 @@ for _ in range(40):
     if probe(c, "198.18.0.4") == "192.0.2.1": break
     time.sleep(.05)
 else: raise AssertionError("target did not start or Direct is broken")
-def check(warp, vpn="203.0.113.1", direct="192.0.2.1"):
+def check(warp, vpn="203.0.113.1", direct="192.0.2.1", lease="live"):
+    load(lease)
     for protocol in ("udp", "tcp"):
         for ip, expected in (("198.18.0.2",warp),("198.18.0.3",vpn),("198.18.0.4",direct)):
             actual = probe(c,ip,protocol)
@@ -147,27 +150,55 @@ print("PASS: bidirectional Core and WARP MSS on the same destination")
 # Keep an established TCP/UDP socket, and also an unreplied UDP conntrack entry.
 session = '''import json,socket,sys
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM if sys.argv[1]=="udp" else socket.SOCK_STREAM)
-s.settimeout(.5); s.connect(("198.18.0.2",18080))
+s.settimeout(.5); s.connect((sys.argv[2],18080))
 for line in sys.stdin:
  try: s.send(line.strip().encode()); print(json.loads(s.recv(1024)),flush=True)
  except OSError: print("blocked",flush=True)
 '''
 for protocol, first in (("tcp","probe"),("udp","probe"),("udp","no-reply")):
-    run(r,"nft","-f",str(pathlib.Path(fixtures)/"warp-before.nft"))
-    p=subprocess.Popen(["ip","netns","exec",c,"python3","-u","-c",session,protocol],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    load("warp-before")
+    load("live")
+    p=subprocess.Popen(["ip","netns","exec",c,"python3","-u","-c",session,protocol,"198.18.0.2"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     try:
         p.stdin.write(first+"\n"); p.stdin.flush()
         assert p.stdout.readline().strip() == ("blocked" if first=="no-reply" else "203.0.113.1")
-        run(r,"nft","-f",str(pathlib.Path(fixtures)/"warp.nft"))
+        load("warp")
+        load("live")
         p.stdin.write("probe\n"); p.stdin.flush()
         assert p.stdout.readline().strip()=="blocked", "old NAT leaked WARP intent through the ordinary VPS exit"
     finally:
         p.stdin.close(); p.wait(timeout=3)
 check("203.0.113.5")
 
+# Real masquerading on both uplinks. Keep the UDP source port and cached fake
+# address throughout both transitions, without clearing unrelated conntrack.
+watch = subprocess.Popen(["ip","netns","exec",r,"env","GOFRO_HELPERS="+helpers,
+                          "sh",helpers+"/direct","watch","lan0"])
+try:
+    for fake,source,down in [("198.18.0.2","203.0.113.5","vpn-only"),
+                             ("198.18.0.3","203.0.113.1","direct")]:
+        p=subprocess.Popen(["ip","netns","exec",c,"python3","-u","-c",session,"udp",fake],
+                           stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        try:
+            for name,expected in [("live",source),(down,"192.0.2.1"),("live",source)]:
+                load(name)
+                for attempt in range(9):
+                    assert watch.poll() is None
+                    p.stdin.write("probe\n"); p.stdin.flush()
+                    result=p.stdout.readline().strip()
+                    if result==expected: break
+                    assert result=="blocked",(name,result)
+                else: raise AssertionError((fake,name,expected))
+        finally:
+            p.stdin.close(); p.wait(timeout=3)
+finally:
+    watch.terminate(); watch.wait(timeout=3)
+print("PASS: live WARP/VPN to Direct and back with reused UDP sockets and real source NAT")
+
 # Even a missing host policy rule must not fall through to the VPS default route.
 run(s,"ip","rule","del","pref","10900")
 check("blocked")
+check("192.0.2.1",lease="vpn-only")
 run(s,"ip","rule","add","pref","10900","from","10.202.1.0/24","iif","gt0","lookup","10900")
 check("203.0.113.5")
 
@@ -176,7 +207,9 @@ run(w,"ip","link","set","CloudflareWARP","down")
 run(w,"ip","route","replace","default","via","169.254.203.1","dev","gofro-warp1")
 assert probe(w,"198.51.100.10") == "203.0.113.1", "injected plaintext uplink is broken; failure test would be meaningless"
 check("blocked")
-run(r,"nft","-f",str(pathlib.Path(fixtures)/"warp-off.nft"))
-check("blocked",vpn="192.0.2.1")
-print("PASS: selective WARP TCP/UDP, shared IPs, NAT transitions, missing policy rule, disconnected WARP and VPN-off fail-closed")
+check("192.0.2.1",lease="vpn-only")
+check("192.0.2.1",vpn="192.0.2.1",lease="direct")
+load("warp-off")
+check("192.0.2.1",vpn="192.0.2.1",lease="vpn-only")
+print("PASS: selective WARP TCP/UDP, shared IPs, NAT transitions, isolated VPS routing and router Direct fallback")
 PY

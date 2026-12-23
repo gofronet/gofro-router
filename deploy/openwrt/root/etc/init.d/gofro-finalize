@@ -11,7 +11,7 @@ install_status_healthy() {
 	[ ! -e "${STATE_DIR:-/etc/gofro}/routing-legacy.json" ] || return 1
 	tables="$(nft list tables)" || return 1
 	if printf '%s\n' "$tables" | grep -Eq '^table inet gofro_guard[[:space:]]*$'; then
-		echo 'warning: runtime guard retained; forwarding may be blocked even after restoring the old release' >&2
+		echo 'error: obsolete blocking table is still installed' >&2
 		return 1
 	fi
 }
@@ -53,13 +53,13 @@ finalize_rollback() {
 	[ -d "$backup" ] || return 1
 	version=${previous##*/}
 	/etc/init.d/gofro-agent stop || return 1
-	# start may rearm the guard without replacing an already-running procd instance.
+	# Force a new instance even if a stale procd registration survives.
 	/etc/init.d/gofro-agent restart || return 1
 	status_file="$(mktemp /tmp/gofro-rollback-status.XXXXXX)" || return 1
 	count=0
 	while [ "$count" -lt 30 ]; do
 		if uclient-fetch -q -T 2 -O "$status_file" 'http://127.0.0.1:8080/healthz' 2>/dev/null && install_status_healthy "$version"; then
-			# Finalize the installer journal only; polling must never clear a runtime guard.
+			# Finalize only after the restored controller has started.
 			rm -f "$pending" "$status_file" "$state_dir/update-restored" || return 1
 			sync || return 1
 			rm -rf "$backup" || return 1

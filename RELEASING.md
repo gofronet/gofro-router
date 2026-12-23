@@ -42,7 +42,7 @@ are scoped to a workflow run; record the run ID and artifact IDs as well.
    with locally staged verified bundles. Do not use the normal Latest updater
    to test an unpublished candidate. Preserve signature verification throughout.
 3. Record target ABI, firmware/OS, bundle hashes and results: installation and
-   management access, DNS, VPN routing, PPPoE, reboot/recovery and guarded
+   management access, DNS, VPN and WARP routing, PPPoE, reboot/recovery and
    rollback. Record untested ABIs explicitly. Keep emulation and physical
    testing separate.
 
@@ -62,7 +62,7 @@ pre-release devices do not establish binary identity.
 Verify fresh VPS setup, restricted SSH management, guest profiles and renewal,
 update and rollback. With explicit operator consent, test [WARP](deploy/server/README.md)
 on the VPS. Confirm MASQUE, route and DNS isolation, selected TCP and UDP over
-Cloudflare, ordinary VPN and Direct egress, loss of WARP without fallback,
+Cloudflare, ordinary VPN and Direct egress, Direct fallback on WARP loss,
 reconnection, Core restart and cold boot. A simulated Cloudflare device only
 checks the policy. Keep the prior Latest until the hardware tests pass.
 
@@ -116,7 +116,9 @@ the installers at an isolated mirror of a complete signed release. Preserve
 the configured trust anchor, compare manifest targets, and verify recovery
 and service health as described in [OpenWrt maintenance](deploy/openwrt/README.md).
 
-A failed guarded rollback can restore management without restoring
-forwarding. The persisted boot guard remains until a compatible agent fully
-reconciles; new-agent degraded health is HTTP `503`, and rollback finalization
-does not declare a retained guard healthy. Never remove it to force completion.
+Use an isolated LAN or a dedicated test device for fault injection. Verify
+native DNS and Direct forwarding on loss of the server, Core and the agent.
+Check lease expiry with a hung agent, cached fake addresses, persistent UDP
+flows and automatic recovery. Test WARP loss separately while VPN remains up.
+Confirm the provider address on Direct, the VPS address on VPN and the
+Cloudflare trace on WARP. A reachable panel alone cannot qualify a release.

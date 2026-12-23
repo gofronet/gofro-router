@@ -24,7 +24,7 @@
   const stateLabel = $derived(
     stale ? "Нет данных о VPN" :
     app.mutation === "mode" ? status.vpn_enabled ? "Отключаем VPN…" : "Подключаем VPN…" :
-    app.connected ? "VPN подключён" : status.vpn_enabled ? "Нет связи с VPN" : "VPN отключён"
+    app.connected ? "VPN подключён" : status.vpn_enabled ? "Нет связи с VPN · Direct" : "VPN отключён"
   );
   let flow = $state<ServerDialogFlow>(null);
   let testing = $state(false);

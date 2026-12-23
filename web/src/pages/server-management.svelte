@@ -452,13 +452,13 @@
   <Dialog title={warpEnable ? "Включить WARP на VPS?" : "Отключить WARP на VPS?"} onclose={() => warpDialog = false} {busy}>
     {#if warpEnable}
       <p class="dialog-intro">Сайты с маршрутом «VPN → WARP» будут открываться через Cloudflare. Адрес VPS для остального трафика сохранится.</p>
-      <p class="notice">Для выбранных правил VPS использует Cloudflare WARP через MASQUE. Если соединение недоступно, трафик этих правил блокируется.</p>
+      <p class="notice">Для выбранных правил VPS использует Cloudflare WARP через MASQUE. Если соединение недоступно, роутер отправляет этот трафик напрямую через провайдера.</p>
       <label class="checkbox-field">
         <input type="checkbox" bind:checked={warpTerms} disabled={busy} />
         <span>Я принимаю <a href="https://www.cloudflare.com/application/terms/" target="_blank" rel="noreferrer">условия Cloudflare WARP</a> и разрешаю установить и зарегистрировать клиент Cloudflare на VPS.</span>
       </label>
     {:else}
-      <p class="dialog-intro">WARP отключится для всех роутеров этого VPS. Сайты с правилом «VPN → WARP» станут недоступны, без перехода на обычный IP. Обычный VPN продолжит работать.</p>
+      <p class="dialog-intro">WARP отключится для всех роутеров этого VPS. Сайты с правилом «VPN → WARP» будут открываться напрямую и увидят IP-адрес провайдера. Остальной VPN-трафик по-прежнему пойдёт через VPS.</p>
     {/if}
     {@render feedback()}
     <div class="form-actions">

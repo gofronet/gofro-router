@@ -3,7 +3,7 @@ set -eu
 
 # Run only inside a disposable Docker --network none container. Mount the real
 # agent as AGENT_BIN and emit_netns_fixtures output as FIXTURES, both read-only.
-# Mount the repository read-only too, for the real guard helper.
+# Mount the repository read-only too, for the real Direct helper.
 ROOT="$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd)"
 if [ "$(uname -s)" != Linux ] || [ "$(id -u)" != 0 ] || [ ! -f /.dockerenv ]; then
 	printf '%s\n' 'BLOCKED: requires a disposable root Linux Docker container' >&2; exit 1;
@@ -13,7 +13,7 @@ for command in ip nft python3 mount conntrack jq jsonfilter dnsmasq; do
 done
 [ -x "${AGENT_BIN:?mount the production agent read-only}" ]
 [ -s "${FIXTURES:?mount real rendered fixtures read-only}/routing.nft" ]
-[ -f "$ROOT/deploy/openwrt/root/usr/libexec/gofro/guard" ]
+[ -f "$ROOT/deploy/openwrt/root/usr/libexec/gofro/direct" ]
 # Loaded kernel tunnel modules may create down, unaddressed template devices.
 ip -j address show | python3 -c 'import json,sys; links=json.load(sys.stdin); assert [x["ifname"] for x in links if "UP" in x["flags"]] == ["lo"] and all(x["ifname"] == "lo" or not x.get("addr_info") for x in links), "requires --network none; refusing existing networking"'
 
@@ -65,7 +65,6 @@ ip -n "$r" route add default via 192.0.2.2
 ip -n "$r" rule add pref 80 fwmark 0x10000/0x30000 lookup main
 ip -n "$r" rule add pref 81 fwmark 0x20000/0x30000 lookup 100
 ip -n "$r" route add default dev gt0 table 100 metric 10 proto 186
-ip -n "$r" route add unreachable default table 100 metric 32767 proto 186
 ip -n "$r" route add 192.168.0.0/24 dev lan0 table 100 proto 186
 # CI's minimal image has no procps/sysctl, and Docker masks /proc/sys read-only.
 # ip netns exec creates a slave mount namespace: this fresh proc mount and all
@@ -90,7 +89,8 @@ ip -n "$w" -6 addr add 2001:db8:ff::2/64 dev peer0 nodad
 ip -n "$c" -6 route add default via 2001:db8:1::1
 ip -n "$w" -6 route add default via 2001:db8:ff::1
 
-python3 - "$r" "$c" "$w" "$v" "$AGENT_BIN" "$FIXTURES" "$ROOT/deploy/openwrt/root/usr/libexec/gofro/guard" <<'PY'
+python3 - "$r" "$c" "$w" "$v" "$AGENT_BIN" "$FIXTURES" "$ROOT/deploy/openwrt/root/usr/libexec/gofro/direct" <<'PY'
+import fcntl
 import hashlib
 import json
 import pathlib
@@ -100,7 +100,7 @@ import sys
 import tempfile
 import time
 
-r, c, w, v, agent_bin, fixtures, guard_helper = sys.argv[1:]
+r, c, w, v, agent_bin, fixtures, direct_helper = sys.argv[1:]
 
 def run(ns, *args, **kwargs):
     return subprocess.run(["ip", "netns", "exec", ns, *args], text=True,
@@ -228,7 +228,11 @@ with tempfile.TemporaryDirectory(prefix="gofro-real-dns-", dir="/run") as tempor
         else:
             raise AssertionError("actual agent startup timed out")
         assert any("network recovery failed" in line and "/bin/false" in line for line in logs), "reconcile did not fail at the intended no-op command"
-        run(r, "nft", "list", "table", "inet", "gofro_guard")
+        # Hold the same apply lock as the controller while testing rendered
+        # fixtures, so periodic reconcile cannot replace them during a case.
+        apply_lock = (root / "apply.lock").open("a")
+        fcntl.flock(apply_lock, fcntl.LOCK_EX)
+        assert "gofro_guard" not in run(r, "nft", "list", "tables", capture_output=True).stdout
         # Check cold degraded startup BEFORE rendered fixtures can mask missing
         # production VIP setup. Keep running the existing cases even if this fails.
         run(c, "python3", "-c", query, "192.168.0.2", "192.168.0.1", "5353", "udp", "900", "")
@@ -271,6 +275,7 @@ print("PASS: cold reconcile failure retains canonical VIP TLS/auth", flush=True)
         for source, destination in (("192.0.2.2", "192.168.0.1"), ("2001:db8:ff::2", "2001:db8:1::1")):
             cases.append((w, source, destination, 5353, "blocked"))
         for ns, source, destination, port, blocked in cases:
+            run(r, "nft", "-f", str(pathlib.Path(fixtures) / "vpn-only.nft"))
             for transport in ("udp", "tcp"):
                 result = subprocess.run(["ip", "netns", "exec", ns, "python3", "-c", query,
                                          source, destination, str(port), transport, str(1000 + completed), blocked],
@@ -373,7 +378,7 @@ assert checks == 14
 print("PASS: 14 actual HTTP/TLS/auth and LuCI identity checks", flush=True)
 '''
         # Observe both sides of the production drop hook: a timeout alone could
-        # be an absent route/listener or the forward guard hiding a VIP WAN leak.
+        # be an absent route/listener or an unrelated firewall rule.
         run(r, "nft", "-f", "-", input='''
 add table inet panel_probe
 add counter inet panel_probe arrived
@@ -412,21 +417,25 @@ with socket.socket(type=socket.SOCK_STREAM if transport == "tcp" else socket.SOC
     else: raise AssertionError("unsupported/wrong-ingress VIP did not silently drop")
 '''
         panel_checks = alias_checks = drop_checks = 0
-        for mode, guarded, tunnel_down in (("routing", False, False), ("off", False, False),
+        native = subprocess.Popen(["ip", "netns", "exec", r, "dnsmasq", "--keep-in-foreground",
+            "--no-resolv", "--no-hosts", "--bind-interfaces", "--interface=lan0", "--interface=lo",
+            "--port=53", "--user=root", f"--pid-file={root / 'dnsmasq.pid'}", "--local-ttl=30",
+            "--host-record=wifi.gofro.net,198.18.0.0",
+            "--host-record=full-direct.test,2001:db8:99::1"], stderr=subprocess.PIPE)
+        time.sleep(.15)
+        assert native.poll() is None, native.stderr.read().decode()
+        for mode, fallback, tunnel_down in (("routing", False, False), ("off", False, False),
                                            ("all", False, False), ("all", False, True),
                                            ("off", True, False), ("routing", True, False),
                                            ("all", True, False)):
             run(r, "nft", "-f", str(pathlib.Path(fixtures) / (mode + ".nft")))
-            if guarded:
-                run(r, "nft", "-f", str(pathlib.Path(fixtures) / "guard.nft"))
-                run(r, "nft", "list", "table", "inet", "gofro_guard", capture_output=True)
-            else:
-                run(r, "nft", "-f", "-", input="destroy table inet gofro_guard\n")
+            lease = "direct.nft" if fallback or tunnel_down else "vpn-only.nft"
+            run(r, "nft", "-f", str(pathlib.Path(fixtures) / lease))
             run(r, "ip", "link", "set", "gt0", "down" if tunnel_down else "up")
             if tunnel_down:
                 run(r, "ip", "route", "flush", "table", "100", "dev", "gt0", "exact", "0.0.0.0/0")
                 route = subprocess.run(["ip", "-n", r, "route", "get", "8.8.8.8", "mark", "0x20000"], capture_output=True)
-                assert route.returncode != 0, "missing tunnel did not fail closed"
+                assert route.returncode == 0 and b"dev wan0" in route.stdout
             else:
                 run(r, "ip", "route", "replace", "default", "dev", "gt0", "table", "100", "metric", "10", "proto", "186")
             for transport in ("tcp", "udp"):
@@ -436,10 +445,10 @@ with socket.socket(type=socket.SOCK_STREAM if transport == "tcp" else socket.SOC
             panel_checks += 14
             if not tunnel_down:
                 before_forward = counts()
-                run(c, "python3", "-c", 'import socket; s=socket.socket(type=socket.SOCK_DGRAM); s.sendto(b"guard probe", ("198.51.100.2", 2080)); s.close()')
+                run(c, "python3", "-c", 'import socket; s=socket.socket(type=socket.SOCK_DGRAM); s.sendto(b"UDP probe", ("198.51.100.2", 2080)); s.close()')
                 after_forward = counts()
-                assert after_forward["forward_before"] > before_forward["forward_before"], "forward guard probe never arrived"
-                assert (after_forward["forward_after"] == before_forward["forward_after"]) == guarded, "forward guard inactive or unguarded positive control failed"
+                assert after_forward["forward_before"] > before_forward["forward_before"], "probe never arrived"
+                assert after_forward["forward_after"] > before_forward["forward_after"], "forwarding blocked"
             forbidden = [(c, port, proto) for port, proto in ((443, "udp"), (53, "tcp"), (53, "udp"),
                          (22, "tcp"), (22, "udp"), (80, "udp"), (8443, "udp"))]
             forbidden += [(ns, port, "tcp") for ns in ((w,) if tunnel_down else (w, v)) for port in (80, 443, 8081, 8443)]
@@ -452,22 +461,12 @@ with socket.socket(type=socket.SOCK_STREAM if transport == "tcp" else socket.SOC
                 assert after_drop["leak"] == after_drop["ingress_dnat"] == 0, after_drop
                 drop_checks += 1
             assert luci.poll() is None and agent.poll() is None, "management process died"
-            print(f"PASS: VIP alias/management/drop isolation: {mode}, guard={guarded}, tunnel_down={tunnel_down}", flush=True)
+            print(f"PASS: VIP alias/management/drop isolation: {mode}, fallback={fallback}, tunnel_down={tunnel_down}", flush=True)
         assert (panel_checks, alias_checks, drop_checks) == (98, 14, 101)
         print(f"PASS: {panel_checks} real panel/LuCI checks, {alias_checks} mode DNS aliases, {drop_checks} observed VIP drops", flush=True)
 
-        # Native OpenWrt host-record contract, including a real AAAA positive
-        # control which FakeDNS filters under the ordinary VPN policy. Ordinary
-        # DNS must now use the VPN responder, never the native dnsmasq cache.
-        protected = subprocess.Popen(["ip", "netns", "exec", v, "dnsmasq", "--keep-in-foreground",
-            "--no-resolv", "--no-hosts", "--bind-interfaces", "--listen-address=1.1.1.1",
-            "--port=53", "--user=root", f"--pid-file={root / 'protected-dnsmasq.pid'}", "--local-ttl=30",
-            "--host-record=full-direct.test,2001:db8:99::1"], stderr=subprocess.PIPE)
-        native = subprocess.Popen(["ip", "netns", "exec", r, "dnsmasq", "--keep-in-foreground",
-            "--no-resolv", "--no-hosts", "--bind-interfaces", "--interface=lan0", "--interface=lo",
-            "--port=53", "--user=root", f"--pid-file={root / 'dnsmasq.pid'}", "--local-ttl=30",
-            "--host-record=wifi.gofro.net,198.18.0.0",
-            "--host-record=full-direct.test,2001:db8:99::1"], stderr=subprocess.PIPE)
+        # The degraded agent uses local DNS even on already redirected sockets.
+        # Actual VPN/WARP DNS and AAAA filtering run in dns-egress-netns.sh.
         aaaa = r'''
 import socket,struct,sys
 address,transport,expected=sys.argv[1:]
@@ -491,7 +490,6 @@ with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET,
         try:
             time.sleep(.15)
             assert native.poll() is None, native.stderr.read().decode()
-            assert protected.poll() is None, protected.stderr.read().decode()
             run(r, "nft", "-f", "-", input='''
 add table inet native_dns_egress_probe
 add counter inet native_dns_egress_probe protected
@@ -504,29 +502,24 @@ add rule inet native_dns_egress_probe output ip daddr 127.0.0.1 meta l4proto { t
                 table = json.loads(run(r, "nft", "-j", "list", "table", "inet", "native_dns_egress_probe", capture_output=True).stdout)
                 return {item["counter"]["name"]: item["counter"]["packets"] for item in table["nftables"] if "counter" in item}
             run(r, "nft", "-f", str(pathlib.Path(fixtures) / "excluded.nft"))
-            run(r, "nft", "-f", str(pathlib.Path(fixtures) / "guard-excluded.nft"))
             for excluded in (False, True, False):
                 before_dns = native_dns_counts()
+                run(r, "nft", "-f", str(pathlib.Path(fixtures) / "vpn-only.nft"))
                 run(c, "ip", "link", "set", "client0", "address", "02:00:00:00:00:02" if excluded else "02:00:00:00:00:01")
-                run(r, "sh", str(pathlib.Path(guard_helper).with_name("dns-flows")), "cleanup", "lan0", "5353")
+                run(r, "sh", str(pathlib.Path(direct_helper).with_name("dns-flows")), "cleanup", "lan0", "5353")
                 for source, address in (("192.168.0.2", "192.168.0.1"), ("2001:db8:1::2", "2001:db8:1::1")):
                     for transport in ("udp", "tcp"):
                         run(c, "python3", "-c", query, source, address, "53", transport, str(3000 + native_checks), "")
-                        run(c, "python3", "-c", aaaa, address, transport, "1" if excluded else "0")
+                        run(c, "python3", "-c", aaaa, address, transport, "1")
                         native_checks += 2
                 after_dns = native_dns_counts()
-                assert after_dns["protected"] - before_dns["protected"] == (0 if excluded else 4), (excluded, before_dns, after_dns)
-                assert after_dns["local"] == 0, "ordinary protected DNS used the native resolver"
-            print(f"PASS: {native_checks} native dnsmasq/FakeDNS checks: excluded panel VIP and unfiltered AAAA, ordinary MAC filters AAAA", flush=True)
-            print("PASS: ordinary MAC DNS uses the protected VPN responder; excluded MAC retains native resolution", flush=True)
+                assert after_dns["protected"] == 0
+                assert after_dns["local"] - before_dns["local"] == (0 if excluded else 4)
+            print(f"PASS: {native_checks} native/FakeDNS VIP and AAAA checks in Direct", flush=True)
         finally:
-            for responder in (native, protected):
-                responder.terminate()
-                try: responder.wait(timeout=5)
-                except subprocess.TimeoutExpired: responder.kill(); responder.wait()
-        # Restore the old helper ownership controls' original empty guard.
+            native.terminate()
+            native.wait(timeout=5)
         run(r, "nft", "-f", str(pathlib.Path(fixtures) / "all.nft"))
-        run(r, "nft", "-f", str(pathlib.Path(fixtures) / "guard.nft"))
     finally:
         if luci is not None:
             luci.terminate()
@@ -535,69 +528,40 @@ add rule inet native_dns_egress_probe output ip daddr 127.0.0.1 meta l4proto { t
         agent.terminate()
         try: agent.wait(timeout=5)
         except subprocess.TimeoutExpired: agent.kill(); agent.wait()
-
-    # Exercise the real helper's strict ownership check against nft's formatter,
-    # after the writer has exited, without discovery or replacement test chains.
-    guard_state = root / "guard-state"
-    guard_state.mkdir(mode=0o700)
-    (guard_state / "guard-device").write_text("lan0\n")
-    (guard_state / "guard-device").chmod(0o600)
-    def routing_objects():
-        result = json.loads(run(r, "nft", "-j", "-s", "list", "table", "inet", "gofro_routing", capture_output=True).stdout)
-        # Full Direct additionally synchronizes this owned set, including adoption of
-        # older tables without it. Every other object must remain byte-identical.
-        result["nftables"] = [x for x in result["nftables"] if x.get("set", {}).get("name") != "device_exclusions"]
-        return result
-    before = routing_objects()
-    assert any(item.get("chain", {}).get("name") == "gofro_dns" for item in before["nftables"])
-    without_dns = {"nftables": [item for item in before["nftables"]
-                               if item.get("chain", {}).get("name") != "gofro_dns"
-                               and item.get("rule", {}).get("chain") != "gofro_dns"]}
-    forward_guard = run(r, "nft", "-s", "-y", "list", "chain", "inet", "gofro_guard", "gofro_guard", capture_output=True).stdout
-    run(r, "nft", "-s", "-y", "list", "chain", "inet", "gofro_routing", "gofro_dns")
-    for action in ("boot", "boot", "stop", "stop"):
-        run(r, "env", f"GOFRO_GUARD_DIR={guard_state}", f"GOFRO_MODE_LOCK={root / 'mode.lock'}",
-            f"GOFRO_HELPERS={pathlib.Path(guard_helper).parent}",
-            "sh", guard_helper, action)
-        after = routing_objects()
-        assert after == (before if action == "boot" else without_dns), f"guard {action} changed unexpected dataplane objects or retained DNS"
-        assert run(r, "nft", "-s", "-y", "list", "chain", "inet", "gofro_guard", "gofro_guard", capture_output=True).stdout == forward_guard, f"guard {action} altered forwarding protection"
-        for table_name in ("gofro_guard", "gofro_routing"):
-            listing = run(r, "nft", "-s", "list", "set", "inet", table_name, "device_exclusions", capture_output=True).stdout
-            assert "type ether_addr" in listing and "elements" not in listing
-        print(f"PASS: actual guard {action}; expected DNS state, other dataplane objects and forwarding guard preserved", flush=True)
-    print(f"PASS: {completed} actual DNS cases and 4 real guard boot/stop checks")
-
-    # Real startup and shell lifecycle synchronize the committed JSON before
-    # fallible TLS setup. No rendered guard may mask a stale exemption here.
+    apply_lock.close()
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    (state / "lan-device").write_text("lan0\n")
+    def check_direct():
+        assert "gofro_guard" not in run(r, "nft", "list", "tables", capture_output=True).stdout
+        for name in ("policy_live", "warp_live"):
+            assert "elements" not in run(r, "nft", "list", "set", "inet", "gofro_routing", name, capture_output=True).stdout
+        assert "198.18.0.1 : 198.51.100.2" in run(r, "nft", "list", "map", "inet", "gofro_routing", "fake_to_real", capture_output=True).stdout
+    for _ in range(2):
+        run(r, "nft", "-f", str(pathlib.Path(fixtures) / "live.nft"))
+        run(r, "env", f"GOFRO_STATE_DIR={state}", f"GOFRO_MODE_LOCK={root / 'mode.lock'}",
+            f"GOFRO_HELPERS={pathlib.Path(direct_helper).parent}", "sh", direct_helper, "stop")
+        check_direct()
+    print("PASS repeated stop preserves cached DNAT and disables redirect before service restart")
+    run(r, "nft", "-f", str(pathlib.Path(fixtures) / "live.nft"))
     config = json.loads((root / "config.json").read_text())
     config["device_exclusions"] = ["02:00:00:00:00:02"]
-    committed = guard_state / "controller.json"
+    committed = state / "controller.json"
     committed.write_text(json.dumps(config)); committed.chmod(0o600)
-    (guard_state / "controller.json.new").write_text('{"device_exclusions": []}')
+    (state / "controller.json.new").write_text('{"device_exclusions": []}')
     failed_args = list(args)
     failed_args[failed_args.index("--config") + 1] = str(committed)
     failed_args[failed_args.index("--tls-cert") + 1] = str(root)  # directory, deterministic TLS failure
     failed = subprocess.run(["ip", "netns", "exec", r, *failed_args], text=True, capture_output=True, timeout=15)
     print("FAILED TLS STARTUP STDOUT:", failed.stdout, "STDERR:", failed.stderr, flush=True)
     assert failed.returncode != 0 and "Is a directory (os error 21)" in failed.stderr, "startup did not fail reading the TLS certificate directory"
-    for action in (None, "boot", "stop"):
-        if action:
-            run(r, "nft", "-f", str(pathlib.Path(fixtures) / "publish-empty.nft"))
-            run(r, "env", f"GOFRO_GUARD_DIR={guard_state}", f"GOFRO_MODE_LOCK={root / 'mode.lock'}",
-                f"GOFRO_HELPERS={pathlib.Path(guard_helper).parent}", "sh", guard_helper, action)
-        for table_name in ("gofro_guard", "gofro_routing"):
-            listing = json.loads(run(r, "nft", "-j", "list", "set", "inet", table_name, "device_exclusions", capture_output=True).stdout)
-            actual = next(item["set"].get("elem", []) for item in listing["nftables"] if "set" in item)
-            assert actual == ["02:00:00:00:00:02"], (action, table_name, actual)
-        for excluded in (True, False):
-            run(c, "ip", "link", "set", "client0", "address", "02:00:00:00:00:02" if excluded else "02:00:00:00:00:01")
-            before_forward = counts()
-            run(c, "python3", "-c", 'import socket; s=socket.socket(type=socket.SOCK_DGRAM); s.sendto(b"committed guard", ("198.51.100.2",2080)); s.close()')
-            after_forward = counts()
-            assert after_forward["forward_before"] == before_forward["forward_before"] + 1, (action, before_forward, after_forward)
-            assert after_forward["forward_after"] == before_forward["forward_after"] + int(excluded), (action, excluded, before_forward, after_forward)
-        print("PASS: actual nft packet enforcement after", action or "failed TLS startup", "committed exclusion wins over candidate JSON", flush=True)
+    check_direct()
+    for excluded in (True, False):
+        run(c, "ip", "link", "set", "client0", "address", "02:00:00:00:00:02" if excluded else "02:00:00:00:00:01")
+        before = counts()
+        run(c, "python3", "-c", 'import socket; s=socket.socket(type=socket.SOCK_DGRAM); s.sendto(b"native", ("198.51.100.2",2080)); s.close()')
+        assert counts()["forward_after"] == before["forward_after"] + 1
+    print("PASS actual forwarding after TLS startup failure for both clients")
     print("PACKET COUNTS:", json.dumps(counts()), flush=True)
     assert cold.returncode == 0, "PRODUCTION BUG: cold reconcile failure answers VIP DNS but canonical TLS/auth is unreachable; rendered fixture preload masks it"
 PY

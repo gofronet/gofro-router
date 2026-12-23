@@ -36,6 +36,26 @@ stat() {
 }
 echo masque-v1 > "$STATE/layout"
 read_network
+# Called by connected_exit in the sourced helper.
+# shellcheck disable=SC2317
+ip() {
+  case "$*" in
+    "-n $NS route show table $TABLE")
+      printf 'default dev %s scope link metric 10\n' "${LINK:-CloudflareWARP}"
+      awk 'BEGIN { for (i=0;i<20000;i++) print "unreachable default metric " i }'
+      return "${ROUTE_STATUS:-0}" ;;
+    "netns exec $NS curl "*)
+      printf 'warp=%s\n' "${TRACE:-on}"
+      return "${CURL_STATUS:-0}" ;;
+    *) return 2 ;;
+  esac
+}
+connected_exit
+TRACE=plus connected_exit
+if TRACE=off connected_exit || CURL_STATUS=1 connected_exit ||
+   ROUTE_STATUS=1 connected_exit || LINK=eth0 connected_exit; then exit 1; fi
+unset -f ip
+echo 'PASS WARP status drains large route tables and requires a successful tunnel trace'
 write_units
 echo 'operator setting' >> "$OVERRIDE"
 if (write_units >/dev/null 2>&1); then exit 1; fi

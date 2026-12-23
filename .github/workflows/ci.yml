@@ -44,7 +44,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Core mTLS, live revocation, NAT, recovery and fail-closed routing
+      - name: Core mTLS, live revocation, NAT, recovery and Direct fallback
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nftables iproute2 jq ethtool
@@ -57,7 +57,6 @@ jobs:
           trap 'rm -rf "$FIXTURES"' EXIT
           bash deploy/openwrt/tests/dataplane-netns.sh --emit-only
           GOFRO_NFT_FIXTURE_DIR="$FIXTURES" cargo test --locked -p gofro-agent dataplane::tests::emit_warp_fixtures -- --exact --ignored
-          GOFRO_NFT_FIXTURE_DIR="$FIXTURES" cargo test --locked -p gofro-agent dataplane::tests::emit_dns_egress_fixtures -- --exact --ignored
           sudo -n docker build -t gofro-native-test -f deploy/openwrt/tests/Dockerfile deploy/openwrt/tests
           sudo -n docker build -t gofro-mode-test - <<'EOF'
           FROM gofro-native-test
@@ -88,8 +87,8 @@ jobs:
           sudo -n docker run --rm --network none --user 0:0 \
             --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN \
             --security-opt apparmor=unconfined \
-            -v "$GITHUB_WORKSPACE:/src:ro" -v "$FIXTURES:/fixtures:ro" \
-            -e AGENT_BIN=/src/target/debug/gofro-agent -e FIXTURES=/fixtures \
+            -v "$GITHUB_WORKSPACE:/src:ro" -e AGENT_BIN=/src/target/debug/gofro-agent \
+            --device /dev/net/tun -e CORE_BIN=/src/target/debug/gofro-core \
             -w /src gofro-mode-test sh deploy/openwrt/tests/dns-egress-netns.sh
           sudo -n docker run --rm --network none --user 0:0 \
             --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN \
@@ -157,7 +156,7 @@ jobs:
           cmp deploy/openwrt/update-public.pem deploy/server/update-public.pem
           sh deploy/openwrt/tests/health.sh
           sh deploy/openwrt/tests/hotplug.sh
-          sh deploy/openwrt/tests/guard.sh
+          sh deploy/openwrt/tests/direct.sh
           sh deploy/openwrt/tests/network.sh
           sh deploy/openwrt/tests/mode.sh
           sh deploy/openwrt/tests/service.sh

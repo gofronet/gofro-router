@@ -92,27 +92,16 @@ snapshot() {
 	save_option firewall.gofro_vpn.mtu_fix "$tmp/firewall-mtu-fix"
 	save_option firewall.gofro_vpn.masq "$tmp/firewall-masq"
 	save_option firewall.gofro_vpn.device "$tmp/firewall-device"
-	for file in tls-cert.pem tls-key.pem guard-device; do
+	for file in tls-cert.pem tls-key.pem; do
 		if [ -e "$state_dir/$file" ]; then cp -p "$state_dir/$file" "$tmp/$file"; else : > "$tmp/$file.absent"; fi
 	done
 	mv -f "$tmp" "$dir" && chmod 700 "$dir" && sync
 }
 
 restore() {
-	# The snapshot covers installer deltas only, never the agent's runtime guard/state.
+	# Restore only installer deltas. The LAN device is discovered on startup.
 	dir=$1; [ -d "$dir" ] || return 1; interface="$(cat "$dir/interface")"
 	[ "$interface" = gt0 ] || return 1
-	# A newly validated boot guard is a retained safety addition, not an undoable setting.
-	# Never overwrite a different/missing current identity with an older LAN device.
-	if [ -f "$dir/guard-device" ] && ! cmp -s "$dir/guard-device" "$state_dir/guard-device"; then
-		echo 'error: boot guard identity changed; refusing rollback to a different LAN' >&2
-		return 1
-	fi
-	if [ -e "$state_dir/guard-device" ] || [ -L "$state_dir/guard-device" ]; then
-		[ ! -L "$state_dir" ] && [ "$(stat -c '%u:%a' "$state_dir")" = 0:700 ] &&
-			[ ! -L "$state_dir/guard-device" ] && [ -f "$state_dir/guard-device" ] &&
-			[ "$(stat -c '%u:%a' "$state_dir/guard-device")" = 0:600 ] || return 1
-	fi
 	if [ -f "$dir/panel-section" ]; then
 		current_panel="$(panel_section)" || return 1
 		saved_panel="$(cat "$dir/panel-section")" || return 1

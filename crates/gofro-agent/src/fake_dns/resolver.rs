@@ -52,6 +52,8 @@ pub(crate) struct FakeDns {
     pub(super) updates: RwLock<()>,
     pub(super) active: AtomicBool,
     vpn_enabled: AtomicBool,
+    vpn_live: AtomicBool,
+    warp_live: AtomicBool,
 }
 
 impl FakeDns {
@@ -70,6 +72,8 @@ impl FakeDns {
             updates: RwLock::new(()),
             active: AtomicBool::new(false),
             vpn_enabled: AtomicBool::new(false),
+            vpn_live: AtomicBool::new(false),
+            warp_live: AtomicBool::new(false),
         })
     }
 
@@ -98,6 +102,18 @@ impl FakeDns {
 
     pub(crate) fn set_vpn_enabled(&self, enabled: bool) {
         self.vpn_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_paths(&self, vpn: bool, warp: bool) {
+        self.warp_live.store(vpn && warp, Ordering::Relaxed);
+        self.vpn_live.store(vpn, Ordering::Relaxed);
+    }
+
+    pub(crate) fn paths(&self) -> (bool, bool) {
+        (
+            self.vpn_live.load(Ordering::Relaxed),
+            self.warp_live.load(Ordering::Relaxed),
+        )
     }
 
     #[cfg(test)]
@@ -155,17 +171,31 @@ impl FakeDns {
         if domain == AP_DOMAIN {
             return panel_response(&request);
         }
-        let Some(route) = upstream_route(
-            &domain,
-            policy,
-            upstream,
-            self.vpn_enabled.load(Ordering::Relaxed),
-            lan,
-        ) else {
+        let (live, warp) = self.paths();
+        let requested = self.vpn_enabled.load(Ordering::Relaxed);
+        if requested && !live {
+            // This can be an already redirected socket during a transition.
+            return query_upstream_with_mark(packet, upstream, dataplane::DIRECT_MARK);
+        }
+        let Some(mut route) = upstream_route(&domain, policy, upstream, requested && live, lan)
+        else {
             return empty_response(&request, ResponseCode::Refused);
         };
+        if route.mark == dataplane::WARP_MARK && !warp {
+            route = UpstreamRoute {
+                address: upstream,
+                mark: dataplane::DIRECT_MARK,
+            };
+        }
         let outgoing = upstream_packet(packet, &request, route)?;
-        let response = query_upstream_with_mark(&outgoing, route.address, route.mark)?;
+        let response =
+            query_upstream_with_mark(&outgoing, route.address, route.mark).or_else(|error| {
+                if route.mark != dataplane::DIRECT_MARK {
+                    query_upstream_with_mark(&outgoing, upstream, dataplane::DIRECT_MARK)
+                } else {
+                    Err(error)
+                }
+            })?;
         let mut message = Message::from_vec(&response).context("invalid upstream DNS response")?;
         if message.message_type() != MessageType::Response
             || message.id() != request.id()
@@ -173,7 +203,11 @@ impl FakeDns {
         {
             bail!("upstream DNS response does not match the request");
         }
-        self.rewrite_response(&mut message, &domain, policy, lan)?;
+        if let Err(error) = self.rewrite_response(&mut message, &domain, policy, lan) {
+            // Never hand out a synthetic address after a failed DNAT commit.
+            tracing::warn!(%error, "FakeDNS mapping failed; using original DNS answer");
+            return Ok(response);
+        }
         message.to_vec().context("failed to encode DNS response")
     }
 
@@ -184,15 +218,14 @@ impl FakeDns {
         policy: &RoutingPolicy,
         lan: &LanContext,
     ) -> Result<()> {
-        let vpn_enabled = self.vpn_enabled.load(Ordering::Relaxed);
+        let vpn_enabled = self.vpn_enabled.load(Ordering::Relaxed) && self.paths().0;
         let domain_target = policy.domain_target(domain).map(|(target, _)| target);
         let rewritten = domain_target
             .is_some()
             .then(|| self.rewrite_records(message, domain, policy, lan))
             .transpose()?
             .unwrap_or(false);
-        let filtered = (vpn_enabled
-            || matches!(domain_target, Some(RouteTarget::Block | RouteTarget::Warp)))
+        let filtered = (vpn_enabled || matches!(domain_target, Some(RouteTarget::Block)))
             && (retain_ipv4_records(message.answers_mut())
                 | retain_ipv4_records(message.additionals_mut()));
         if rewritten || filtered {

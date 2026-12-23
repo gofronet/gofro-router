@@ -108,9 +108,9 @@ reject ZONE_MEMBERS='lan wan6'
 reject ZONE_NAME=wan
 reject DUPLICATE=1
 reject OFFLOAD=1
-grep -Fq 'flow_offloading is incompatible' "$TMP/error"
+grep -Fq 'flow_offloading bypasses Gofro routing' "$TMP/error"
 reject OFFLOAD_HW=1
-grep -Fq 'flow_offloading_hw is incompatible' "$TMP/error"
+grep -Fq 'flow_offloading_hw bypasses Gofro routing' "$TMP/error"
 GOFRO_TEST_DEVICE=eth0 PATH="$TMP:$PATH" sh "$SNAPSHOT" | grep -Fq '"device":"eth0"'
 BRIDGE_MEMBERS='lan1 lan2' PATH="$TMP:$PATH" sh "$SNAPSHOT" | grep -Fq '"device":"br-home"'
 echo 'PASS network identity, zone and offloading checks'

@@ -21,11 +21,13 @@ ip link add br-home type dummy
 ip link set br-home up
 ip link add gt0 type dummy
 ip link set gt0 up
+ip route replace default dev br-home
+ip route add unreachable default table 100 metric 32767 proto 186
 main="$(ip -4 -N route show table main)"; local_routes="$(ip -4 -N route show table local)"
 mode vpn
 ip -4 -o route show table 100 | grep -q 'proto bgp'
 routes | grep -Fxq '192.168.44.0/24 dev br-home proto 186 scope 253'
-routes | grep -Fxq '7 default proto 186 metric 32767'
+ip route get 203.0.113.1 mark 0x60000 | grep -q 'dev br-home'
 first="$(routes)"
 mode vpn
 mode check
@@ -34,13 +36,15 @@ echo 'PASS real iproute2 fresh apply, bgp rendering, second apply and check'
 
 mode tunnel-up
 routes | grep -Fxq 'default dev gt0 proto 186 scope 253 metric 10'
+ip route get 203.0.113.1 mark 0x20000 | grep -q 'dev gt0'
 mode tunnel-up
 mode tunnel-down
 mode tunnel-down
 [ "$(routes)" = "$first" ]
 mode tunnel-up
 mode bypass
-[ "$(routes)" = '7 default proto 186 metric 32767' ]
+[ -z "$(routes)" ]
+ip route get 203.0.113.1 mark 0x20000 | grep -q 'dev br-home'
 mode bypass
 mode check
 mode vpn

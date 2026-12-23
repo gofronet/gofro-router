@@ -122,6 +122,6 @@ echo 'PASS: OpenWrt lane count, compact limit, pacing and congestion-control val
 printf isolated >/opt/core-test
 gofro-core --server --interface gt9 --config /opt/keys/server.json &
 timeout 75 /opt/agent-test --ignored --exact controller::tests::core_transport_lifecycle --nocapture
-ip route show table 100 | grep 'unreachable default'
+if ip route show table 100 | grep -q 'unreachable default'; then exit 1; fi
 if nft list table inet gofro_guard >/dev/null 2>&1; then exit 1; fi
 echo 'PASS: rollback after failed Core start and authentication, activation and shutdown'

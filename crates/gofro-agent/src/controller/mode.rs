@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, anyhow};
 
-use super::{Change, apply_policy, clear_guard, external, install_guard, update_config};
+use super::{Change, apply_policy, enter_direct, external, finish_apply, update_config};
 use crate::{
     AppState,
     model::{ControllerConfig, ServerProfile},
@@ -45,14 +45,13 @@ pub(crate) fn reconcile_locked(state: &AppState, _apply: &std::fs::File) -> Resu
         .routing
         .write()
         .map_err(|_| anyhow!("routing lock poisoned"))?;
-    install_guard(state, &config.device_exclusions)?;
-    // Only a full reconcile may take ownership of a guard left by a failed update.
+    enter_direct(state)?;
     apply_policy(state, &config, &policy, &config.device_exclusions)?;
     *active = policy;
     state.fake_dns.set_vpn_enabled(config.vpn_enabled);
     external("dns-cleanup", || crate::network::cleanup_dns_flows(state))?;
     external("network", || apply_network(state, &config))?;
-    clear_guard(state)?;
+    finish_apply(state)?;
     state.routing_degraded.store(false, Ordering::Relaxed);
     Ok(())
 }
@@ -70,7 +69,7 @@ pub(super) fn apply_network(state: &AppState, config: &ControllerConfig) -> Resu
     }
 }
 
-pub(super) fn active_server(config: &ControllerConfig) -> Result<&ServerProfile> {
+pub(crate) fn active_server(config: &ControllerConfig) -> Result<&ServerProfile> {
     let key = config
         .active_server_key
         .as_deref()

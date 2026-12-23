@@ -13,7 +13,7 @@ gofro_fail() {
 
 gofro_apply_lock() {
 	local state ancestor
-	state=${GOFRO_GUARD_DIR:-/etc/gofro}
+	state=${GOFRO_STATE_DIR:-/etc/gofro}
 	case "$state" in /*) ;; *) gofro_fail 'state directory must be absolute' ;; esac
 	[ "$(id -u)" = 0 ] || gofro_fail 'root required'
 	[ ! -L "$state" ] || gofro_fail 'unsafe state directory'
@@ -47,11 +47,11 @@ start_service() {
 
 	# Isolate procd's JSON query; return would submit an empty instance set.
 	# Only explicit start is a no-op: restart/reload must launch after stop.
-	if [ "${action:-}" = start ] && (service_running); then exit 0; fi
+	if [ "${action:-}" = start ] && (service_running instance1); then exit 0; fi
 
 	gofro_apply_lock
 	helpers=${GOFRO_HELPERS:-/usr/libexec/gofro}
-	snapshot="$(GOFRO_APPLY_LOCK_FD=8 "$helpers/guard" prepare)" || gofro_fail 'guard preparation failed'
+	snapshot="$("$helpers/direct" prepare)" || gofro_fail 'failed to restore Direct'
 	lan_interface="$(printf '%s' "$snapshot" | jsonfilter -e '@.device')"
 	lan_subnet="$(printf '%s' "$snapshot" | jsonfilter -e '@.subnet')"
 	lan_address="$(printf '%s' "$snapshot" | jsonfilter -e '@.address')"
@@ -84,8 +84,14 @@ start_service() {
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance || gofro_fail 'cannot define instance'
+	procd_open_instance dns_cleanup
+	procd_set_param command "$helpers/direct" watch "$lan_interface"
+	procd_set_param respawn 3600 2 0
+	procd_set_param term_timeout 3
+	procd_set_param stderr 1
+	procd_close_instance || gofro_fail 'cannot define DNS cleanup instance'
 	# Instance JSON only: release before rc.common submits it and the new
-	# controller immediately try-locks. Old PIDs are gone; the guard stays armed.
+	# controller immediately try-locks. Native forwarding stays available.
 	exec 8>&-
 }
 
@@ -98,7 +104,7 @@ reload_service() {
 }
 
 gofro_capture_instances() {
-	local status values pids pid timeout running count kind
+	local status values pids pid timeout running count
 	status="$(ubus call service list '{"name":"gofro-agent"}')" || gofro_fail 'cannot inspect procd instances'
 	[ "$(printf '%s' "$status" | jsonfilter -t '@')" = object ] || gofro_fail 'invalid procd response'
 	# jsonfilter returns 1 for no matches (stopped/not yet registered).
@@ -126,46 +132,22 @@ gofro_capture_instances() {
 		if [ "${#timeout}" -gt 3 ] || [ "$timeout" -gt 300 ]; then gofro_fail 'invalid termination timeout'; fi
 		[ "$timeout" -le "$gofro_stop_wait" ] || gofro_stop_wait=$timeout
 	done
-	# No PIDs alone is not proof: a registered instance may be awaiting respawn.
-	gofro_stop_empty=
-	kind="$(printf '%s' "$status" | jsonfilter -t '@["gofro-agent"]')" ||
-		[ "$?" = 1 ] || gofro_fail 'cannot inspect procd service'
-	case "$kind" in
-		'') gofro_stop_empty=1 ;;
-		object)
-			[ "$(printf '%s' "$status" | jsonfilter -t '@["gofro-agent"].instances')" = object ] ||
-				gofro_fail 'invalid procd instance map'
-			values="$(printf '%s' "$status" | jsonfilter -e '@["gofro-agent"].instances[*]')" ||
-				[ "$?" = 1 ] || gofro_fail 'cannot inspect procd instance map'
-			[ -n "$values" ] || gofro_stop_empty=1 ;;
-		*) gofro_fail 'invalid procd service' ;;
-	esac
 }
 
 stop_service() {
-	local identity
 	gofro_apply_lock
 	gofro_stop_pids=
 	gofro_stop_wait=5
-	gofro_stop_no_guard=
 	gofro_capture_instances
-	identity=${GOFRO_GUARD_DIR:-/etc/gofro}/guard-device
-	if [ "$gofro_stop_empty" = 1 ] && [ ! -e "$identity" ] && [ ! -L "$identity" ]; then
-		# A first-upgrade crash may publish current before ever preparing a guard.
-		gofro_stop_no_guard=1
-	else
-		GOFRO_APPLY_LOCK_FD=8 "${GOFRO_HELPERS:-/usr/libexec/gofro}/guard" stop || gofro_fail 'stop guard failed; not killing agent'
-	fi
+	"${GOFRO_HELPERS:-/usr/libexec/gofro}/direct" stop || echo 'gofro: Direct cleanup will be retried after stop' >&2
 	# FD 8 survives this return and rc.common's asynchronous procd_kill.
 }
 
 service_stopped() {
-	local pid alive remaining identity
+	local pid alive remaining
 	# Also capture a crash/respawn replacement between the first query and
 	# procd_kill. Procd retains terminating instances until their exit callback.
 	gofro_capture_instances
-	[ "$gofro_stop_no_guard" != 1 ] || [ "$gofro_stop_empty" = 1 ] ||
-		gofro_fail 'procd instances appeared without guard identity; stop aborted'
 	remaining=$((${gofro_stop_wait:?} + 5))
 	while :; do
 		alive=
@@ -174,13 +156,10 @@ service_stopped() {
 			if kill -0 "$pid" 2>/dev/null; then alive=1; fi
 		done
 		[ -n "$alive" ] || break
-		[ "$remaining" -gt 0 ] || gofro_fail 'old agent did not exit; guard retained, restart aborted'
+		[ "$remaining" -gt 0 ] || gofro_fail 'old agent did not exit; restart aborted'
 		sleep 1 || gofro_fail 'process-exit wait failed'
 		remaining=$((remaining - 1))
 	done
-	identity=${GOFRO_GUARD_DIR:-/etc/gofro}/guard-device
-	if [ "$gofro_stop_no_guard" != 1 ] || [ -e "$identity" ] || [ -L "$identity" ]; then
-		GOFRO_APPLY_LOCK_FD=8 "${GOFRO_HELPERS:-/usr/libexec/gofro}/guard" boot || gofro_fail 'post-stop guard failed'
-	fi
+	"${GOFRO_HELPERS:-/usr/libexec/gofro}/direct" stop || gofro_fail 'post-stop Direct cleanup failed'
 	exec 8>&-
 }

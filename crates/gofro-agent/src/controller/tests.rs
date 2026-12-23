@@ -20,13 +20,12 @@ use std::{
 // The thread-local runner isolates tests from live services and nftables.
 #[derive(Default)]
 struct Runner {
-    kernel_guard: Vec<crate::model::MacAddress>,
     kernel_routing: Vec<crate::model::MacAddress>,
     publish_expected: Option<Vec<crate::model::MacAddress>>,
     policy_exclusions: Vec<Vec<crate::model::MacAddress>>,
     calls: Vec<&'static str>,
     failures: VecDeque<&'static str>,
-    guarded: bool,
+    applying_in_direct: bool,
     real_network: bool,
     apply_lock: Option<std::path::PathBuf>,
 }
@@ -34,19 +33,16 @@ thread_local! { static RUNNER: RefCell<Option<Runner>> = const { RefCell::new(No
 
 pub(super) fn record_kernel_exclusions(step: &str, exclusions: &[crate::model::MacAddress]) {
     RUNNER.with_borrow_mut(|runner| {
-        if let Some(runner) = runner {
-            if matches!(step, "guard" | "publish") {
-                runner.kernel_guard = exclusions.to_vec();
-            }
-            if matches!(step, "policy" | "publish") {
-                runner.kernel_routing = exclusions.to_vec();
-            }
+        if let Some(runner) = runner
+            && matches!(step, "policy" | "publish")
+        {
+            runner.kernel_routing = exclusions.to_vec();
         }
     });
 }
 
 #[test]
-fn committed_removal_repairs_publication_or_independently_revokes_guard_membership() {
+fn committed_removal_repairs_publication_and_keeps_direct_until_retry() {
     if run_in_child() {
         return;
     }
@@ -85,20 +81,13 @@ fn committed_removal_repairs_publication_or_independently_revokes_guard_membersh
         assert_eq!(state.config.lock().unwrap().device_exclusions, [b]);
         RUNNER.with_borrow(|runner| {
             let r = runner.as_ref().unwrap();
-            assert!(r.guarded);
-            assert_eq!(
-                r.kernel_guard,
-                [b],
-                "removed MAC retains forwarding exemption"
-            );
+            assert!(r.applying_in_direct);
             let repaired = failures.len() < if postrename { 1 } else { 2 };
             assert_eq!(
                 r.kernel_routing,
                 if repaired { vec![b] } else { vec![a, b] }
             );
-            if !repaired {
-                assert_eq!(r.calls.last(), Some(&"guard"));
-            }
+            assert!(r.calls.ends_with(&["direct", "dns-cleanup"]));
         });
         assert!(state.routing_degraded.load(Ordering::Relaxed));
     }
@@ -144,7 +133,7 @@ fn exclusions_commit_before_publication_and_keep_latest_list() {
             let r = runner.as_ref().unwrap();
             assert_eq!(
                 r.calls,
-                ["guard", "policy", "publish", "dns-cleanup", "clear"]
+                ["direct", "policy", "publish", "dns-cleanup", "ready"]
             );
             assert_eq!(r.policy_exclusions, [frozen]);
         });
@@ -160,7 +149,10 @@ fn exclusions_commit_before_publication_and_keep_latest_list() {
         [a]
     );
     RUNNER.with_borrow(|runner| {
-        assert_eq!(runner.as_ref().unwrap().calls, ["guard", "policy", "clear"])
+        assert_eq!(
+            runner.as_ref().unwrap().calls,
+            ["direct", "policy", "ready"]
+        )
     });
 }
 
@@ -184,7 +176,7 @@ fn exclusion_publish_and_cleanup_failures_are_committed_and_full_retry_repairs()
         );
         assert_eq!(state.config.lock().unwrap().device_exclusions, [mac]);
         assert!(state.routing_degraded.load(Ordering::Relaxed));
-        RUNNER.with_borrow(|runner| assert!(runner.as_ref().unwrap().guarded));
+        RUNNER.with_borrow(|runner| assert!(runner.as_ref().unwrap().applying_in_direct));
         reconcile(state).unwrap();
         assert!(!state.routing_degraded.load(Ordering::Relaxed));
     }
@@ -217,10 +209,9 @@ fn sync_failure_distinguishes_unpublished_and_published_configuration() {
         assert_eq!(state.routing_degraded.load(Ordering::Relaxed), published);
         RUNNER.with_borrow(|runner| {
             let r = runner.as_ref().unwrap();
-            assert_eq!(r.guarded, published);
+            assert_eq!(r.applying_in_direct, published);
             assert_eq!(r.calls.contains(&"publish"), published);
             assert_eq!(r.kernel_routing.contains(&mac), published);
-            assert_eq!(r.kernel_guard.contains(&mac), published);
             assert_eq!(r.policy_exclusions.len(), if published { 1 } else { 2 });
         });
     }
@@ -243,7 +234,7 @@ fn network_rollback_failure_still_restores_old_policy() {
     RUNNER.with_borrow(|runner| {
         assert_eq!(
             runner.as_ref().unwrap().calls,
-            ["probe-core", "guard", "network", "network", "policy"]
+            ["probe-core", "direct", "network", "network", "policy"]
         )
     });
     assert!(fixture.0.routing_degraded.load(Ordering::Relaxed));
@@ -267,7 +258,10 @@ fn mutation_limit_rejects_before_any_effect_and_duplicate_add_is_idempotent() {
     update_device_exclusion(state, "02:00:00:00:00:01".parse().unwrap(), true).unwrap();
     assert_eq!(state.config.lock().unwrap().device_exclusions.len(), 256);
     RUNNER.with_borrow(|runner| {
-        assert_eq!(runner.as_ref().unwrap().calls, ["guard", "policy", "clear"])
+        assert_eq!(
+            runner.as_ref().unwrap().calls,
+            ["direct", "policy", "ready"]
+        )
     });
 }
 
@@ -331,16 +325,16 @@ pub(super) fn run_external(step: &'static str) -> Option<Result<()>> {
                 bail!("injected {step} failure");
             }
             match step {
-                "guard" | "publish" => runner.guarded = true,
-                "clear" => {
-                    assert!(runner.guarded);
-                    runner.guarded = false;
+                "direct" => runner.applying_in_direct = true,
+                "ready" => {
+                    assert!(runner.applying_in_direct);
+                    runner.applying_in_direct = false;
                 }
                 "network" | "select-peer" | "confirm-core" | "policy" | "dns-cleanup" => {
-                    assert!(runner.guarded)
+                    assert!(runner.applying_in_direct)
                 }
-                "probe-core" => assert!(!runner.guarded),
-                "sync" => {}
+                "probe-core" => assert!(!runner.applying_in_direct),
+                "sync" | "publish" => {}
                 _ => panic!("unexpected external operation: {step}"),
             }
             Ok(())
@@ -445,7 +439,7 @@ fn core_transport_lifecycle() {
     use std::{path::Path, process::Command, time::Duration};
     assert_eq!(fs::read_to_string("/opt/core-test").unwrap(), "isolated");
     let mut fixture = Fixture::new();
-    // Exercise the real network, nftables, policy route and guard operations.
+    // Exercise the real network, nftables, policy route and Direct fallback.
     RUNNER.with_borrow_mut(|r| *r = None);
     let state = &mut fixture.0;
     state.mode_command = "/usr/libexec/gofro/mode".into();
@@ -467,7 +461,7 @@ fn core_transport_lifecycle() {
         }
         panic!("no live Core session");
     };
-    // Fail after probing under the forwarding guard.
+    // Fail after probing while traffic is still in Direct.
     fs::write("/opt/fail-start", "").unwrap();
     assert!(set_mode(state, true).is_err());
     assert!(!state.routing_degraded.load(Ordering::Relaxed));
@@ -559,9 +553,17 @@ fn core_transport_lifecycle() {
     fs::remove_file("/opt/fail-start").unwrap();
     set_mode(state, true).unwrap();
     connected();
+    // This fixture has no Internet responder. A live mTLS socket alone must
+    // never make the UI advertise a working exit.
+    assert!(
+        crate::api::load_status(state)
+            .unwrap()
+            .authenticated_age_seconds
+            .is_none()
+    );
     let active = crate::api::load_status(state).unwrap();
     assert!(active.core.unwrap().has_responsive_lane());
-    assert!(active.authenticated_age_seconds.is_some());
+    assert!(!dataplane::policy_live(&state.lan));
     let pid = fs::read_to_string("/opt/client.pid").unwrap();
     // Drop the uplink without FIN/RST. The panel and installation health
     // check must stop reporting a handshake before the sockets time out.
@@ -582,8 +584,9 @@ fn core_transport_lifecycle() {
     nft("delete table inet stalled");
     network::confirm_core().unwrap();
     let restored = crate::api::load_status(state).unwrap();
-    assert!(restored.authenticated_age_seconds.is_some());
-    println!("PASS: Core status withdraws and restores authentication during a one-way outage");
+    assert!(restored.core.unwrap().has_responsive_lane());
+    assert!(restored.authenticated_age_seconds.is_none());
+    println!("PASS: Core channels recover after a one-way outage; unverified egress stays offline");
     reconcile(state).unwrap();
     assert_eq!(pid, fs::read_to_string("/opt/client.pid").unwrap());
     connected();
@@ -640,7 +643,7 @@ fn mutate(state: &AppState, operation: &str) -> Result<()> {
 }
 
 #[test]
-fn guard_failure_never_mutates_or_rolls_back_sibling_paths() {
+fn direct_transition_failure_never_mutates_or_rolls_back_sibling_paths() {
     if run_in_child() {
         return;
     }
@@ -648,7 +651,7 @@ fn guard_failure_never_mutates_or_rolls_back_sibling_paths() {
         let fixture = Fixture::new();
         let state = &fixture.0;
         let before = fs::read(&state.config_path).unwrap();
-        RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().failures.push_back("guard"));
+        RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().failures.push_back("direct"));
         assert!(mutate(state, operation).is_err(), "{operation}");
         RUNNER.with_borrow(|runner| {
             assert!(
@@ -657,7 +660,7 @@ fn guard_failure_never_mutates_or_rolls_back_sibling_paths() {
                     .unwrap()
                     .calls
                     .iter()
-                    .all(|step| matches!(*step, "probe-core" | "guard")),
+                    .all(|step| matches!(*step, "probe-core" | "direct")),
                 "{operation}"
             )
         });
@@ -687,7 +690,7 @@ fn failed_rollback_blocks_all_partial_requests_until_full_reconcile() {
         assert!(state.routing_degraded.load(Ordering::Relaxed));
         RUNNER.with_borrow_mut(|runner| {
             let runner = runner.as_mut().unwrap();
-            assert!(runner.guarded);
+            assert!(runner.applying_in_direct);
             runner.calls.clear();
         });
         for operation in [
@@ -723,9 +726,9 @@ fn failed_rollback_blocks_all_partial_requests_until_full_reconcile() {
             let runner = runner.as_ref().unwrap();
             assert_eq!(
                 runner.calls,
-                ["guard", "policy", "dns-cleanup", "network", "clear"]
+                ["direct", "policy", "dns-cleanup", "network", "ready"]
             );
-            assert!(!runner.guarded);
+            assert!(!runner.applying_in_direct);
         });
         assert!(!state.routing_degraded.load(Ordering::Relaxed));
         mutate(state, "same-mode").unwrap();
@@ -783,12 +786,12 @@ fn full_reconcile_publishes_saved_policy_before_network_and_stops_on_policy_fail
                     assert_eq!(
                         runner.calls,
                         if failure == "network" {
-                            vec!["guard", "policy", "dns-cleanup", "network"]
+                            vec!["direct", "policy", "dns-cleanup", "network"]
                         } else {
-                            vec!["guard", "policy"]
+                            vec!["direct", "policy"]
                         }
                     );
-                    assert!(runner.guarded);
+                    assert!(runner.applying_in_direct);
                 });
                 assert!(state.routing_degraded.load(Ordering::Relaxed));
                 assert_eq!(fs::read(&state.config_path).unwrap(), saved);
@@ -835,17 +838,17 @@ fn persistence_failure_rolls_back_every_live_server_path() {
                 runner.calls,
                 [
                     "probe-core",
-                    "guard",
+                    "direct",
                     "network",
                     "confirm-core",
                     "policy",
                     "network",
                     "policy",
-                    "clear"
+                    "ready"
                 ],
                 "{operation}"
             );
-            assert!(!runner.guarded);
+            assert!(!runner.applying_in_direct);
         });
         assert!(!state.routing_degraded.load(Ordering::Relaxed));
         assert_eq!(before, fs::read(&state.config_path).unwrap());
@@ -873,18 +876,18 @@ fn last_server_requires_vpn_off_and_import_does_not_enable_it() {
 }
 
 #[test]
-fn clear_failure_and_failed_startup_reconcile_latch_degraded() {
+fn missing_dataplane_and_failed_startup_reconcile_latch_degraded() {
     if run_in_child() {
         return;
     }
     let fixture = Fixture::new();
     let state = &fixture.0;
-    RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().failures.push_back("clear"));
+    RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().failures.push_back("ready"));
     assert!(mutate(state, "routing").is_err());
     assert!(state.routing_degraded.load(Ordering::Relaxed));
-    // Model a new process encountering the retained kernel guard at startup.
+    // Model a new process failing to reset the policy at startup.
     state.routing_degraded.store(false, Ordering::Relaxed);
-    RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().failures.push_back("guard"));
+    RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().failures.push_back("direct"));
     assert!(reconcile(state).is_err());
     assert!(state.routing_degraded.load(Ordering::Relaxed));
     assert!(mutate(state, "same-mode").is_err());
@@ -893,7 +896,7 @@ fn clear_failure_and_failed_startup_reconcile_latch_degraded() {
 }
 
 #[test]
-fn failed_reconcile_keeps_guard_and_blocks_partial_requests_until_retry() {
+fn failed_reconcile_keeps_direct_and_blocks_partial_requests_until_retry() {
     if run_in_child() {
         return;
     }
@@ -902,11 +905,11 @@ fn failed_reconcile_keeps_guard_and_blocks_partial_requests_until_retry() {
     mutate(state, "same-mode").unwrap();
     mutate(state, "routing").unwrap();
     mutate(state, "edit").unwrap();
-    for step in ["network", "policy", "clear"] {
+    for step in ["network", "policy", "ready"] {
         RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().failures.push_back(step));
         assert!(reconcile(state).is_err());
         assert!(state.routing_degraded.load(Ordering::Relaxed));
-        RUNNER.with_borrow(|runner| assert!(runner.as_ref().unwrap().guarded));
+        RUNNER.with_borrow(|runner| assert!(runner.as_ref().unwrap().applying_in_direct));
         assert!(mutate(state, "same-mode").is_err());
     }
     reconcile(state).unwrap();
@@ -916,7 +919,7 @@ fn failed_reconcile_keeps_guard_and_blocks_partial_requests_until_retry() {
 }
 
 #[test]
-fn synchronous_mode_repairs_missed_hotplug_and_failure_retains_guard() {
+fn synchronous_mode_repairs_missed_hotplug_and_failure_retains_direct() {
     if run_in_child() {
         return;
     }
@@ -966,7 +969,7 @@ esac
         assert!(!state.routing_degraded.load(Ordering::Relaxed));
         RUNNER.with_borrow_mut(|runner| {
             let runner = runner.as_mut().unwrap();
-            assert!(!runner.guarded);
+            assert!(!runner.applying_in_direct);
             assert!(runner.calls.contains(&"select-peer"));
             runner.calls.clear();
         });
@@ -981,9 +984,9 @@ esac
             let runner = runner.as_ref().unwrap();
             assert_eq!(
                 runner.calls,
-                ["guard", "policy", "dns-cleanup", "network", "select-peer"]
+                ["direct", "policy", "dns-cleanup", "network", "select-peer"]
             );
-            assert!(runner.guarded);
+            assert!(runner.applying_in_direct);
         });
         assert!(mutate(state, "same-mode").is_err());
     }
@@ -1010,7 +1013,7 @@ fn lifecycle_owner_rejects_all_writers_before_local_locks_and_release_allows_hea
     let config = state.config.lock().unwrap();
     for degraded in [false, true] {
         state.routing_degraded.store(degraded, Ordering::Relaxed);
-        RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().guarded = degraded);
+        RUNNER.with_borrow_mut(|runner| runner.as_mut().unwrap().applying_in_direct = degraded);
         for operation in [
             "mode",
             "same-mode",
@@ -1040,7 +1043,7 @@ fn lifecycle_owner_rejects_all_writers_before_local_locks_and_release_allows_hea
         RUNNER.with_borrow(|runner| {
             let runner = runner.as_ref().unwrap();
             assert!(runner.calls.is_empty());
-            assert_eq!(runner.guarded, degraded);
+            assert_eq!(runner.applying_in_direct, degraded);
         });
         assert_eq!(before, fs::read(&state.config_path).unwrap());
         assert_eq!(before, serde_json::to_vec_pretty(&*config).unwrap());

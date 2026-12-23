@@ -83,7 +83,7 @@ server sysctl -qw net.ipv4.ip_forward=1
 server sh "$dir/firewall.sh" wan
 server sh "$dir/firewall.sh" wan
 ip rule add pref 81 iif home lookup 100
-ip route add unreachable default table 100 metric 32767
+ip route add default via 192.0.2.1 dev outer
 nft -f - <<'EOF'
 table inet test {
     chain postrouting {
@@ -510,15 +510,14 @@ EOF
     [[ $(awk '/gt0:/ {print $2}' /proc/net/dev) -gt $before ]]
     echo 'PASS: offline boot, WAN blackhole, heartbeat timeout and reconnection'
     # Simulate the old process dying between status publications. The kernel
-    # removes the non-persistent TUN; only the permanent guard route may remain.
+    # removes the non-persistent TUN. Routing must resume on the uplink.
     kill -KILL "$router"
     wait "$router" || [[ $? == 137 ]]
     [[ -s $data/router ]]
     # Keep the stale status in place, but never let ready() mistake it for
     # a publication by the replacement process after it restores the route.
     ln "$data/router" "$data/pre-crash"
-    ip route show table 100 | grep 'unreachable default'
-    if ip route get 198.51.100.2 from 192.168.50.2 iif home 2>/dev/null; then exit 1; fi
+    ip route get 198.51.100.2 from 192.168.50.2 iif home | grep 'dev outer'
     ip route add blackhole default metric 10 proto static table 100
     if timeout 4 "$router_exe" --config "$data/keys/client-2.json" --openwrt; then exit 1; else [[ $? != 124 ]]; fi
     ip route show table 100 | grep 'blackhole default.*metric 10'
@@ -572,7 +571,7 @@ EOF
     client python3 "$dir/tests/traffic.py" probe
     rmdir "$data/router"
     ready
-    echo 'PASS: SIGKILL, fail-closed restart, foreign route refusal and status recovery'
+    echo 'PASS: SIGKILL, uplink fallback, foreign route refusal and status recovery'
 fi
 if [[ ${TEST_SLOW_LANE:-0} == 1 ]]; then
     # Identify the same bulk lane on both ends without depending on ephemeral
@@ -673,6 +672,5 @@ check_streams
 client python3 "$dir/tests/traffic.py" probe
 kill "$router"
 wait "$router"
-ip route show table 100 | grep 'unreachable default'
-if ip route get 198.51.100.2 from 192.168.50.2 iif home 2>/dev/null; then exit 1; fi
-echo 'PASS: reconnect, retained TUN and fail-closed routing'
+ip route get 198.51.100.2 from 192.168.50.2 iif home | grep 'dev outer'
+echo 'PASS: reconnect, retained TUN and Direct routing on stop'

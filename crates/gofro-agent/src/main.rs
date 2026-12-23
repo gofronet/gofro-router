@@ -12,6 +12,7 @@ mod managed;
 mod model;
 mod network;
 mod onboarding;
+mod reachability;
 mod resources;
 mod routing;
 mod stats;
@@ -76,6 +77,10 @@ struct Args {
     #[arg(long, default_value = "/etc/gofro/controller.json")]
     config: PathBuf,
 
+    /// Validate a saved controller and its rules without changing networking.
+    #[arg(long, conflicts_with = "init_security")]
+    check_config: bool,
+
     #[arg(long, default_value = "/etc/gofro/managed-vps")]
     management_dir: PathBuf,
 
@@ -129,6 +134,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let limits = args.memory_profile.resolve();
+    if args.check_config {
+        anyhow::ensure!(args.config.is_file(), "missing controller configuration");
+        let config = config::load_committed(&args.config)?;
+        if config.vpn_enabled || config.active_server_key.is_some() {
+            controller::active_server(&config)?;
+        }
+        let geodata = GeoData::load_with_limits(&args.geosite, &args.geoip, limits)?;
+        RoutingPolicy::compile(config.routing, Arc::new(geodata))?;
+        return Ok(());
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(
             std::thread::available_parallelism()
@@ -175,21 +190,12 @@ async fn run(args: Args, limits: ResourceLimits) -> Result<()> {
     {
         bail!("DNS must listen on the LAN address and use local DNS port 53");
     }
-    // Keep forwarding closed even if configuration, TLS or listener setup fails.
+    // Restore native forwarding and DNS even when the saved profile cannot load.
     let startup_apply = network::lock_apply_path(&args.config)?;
-    let config = match config::load_committed(&args.config) {
-        Ok(config) => config,
-        Err(error) => {
-            dataplane::install_guard(&lan, &[]).context("failed to protect LAN forwarding")?;
-            return Err(error);
-        }
-    };
-    if let Err(error) = config::sync_committed(&args.config) {
-        dataplane::install_guard(&lan, &[])?;
-        return Err(error);
-    }
-    dataplane::synchronize_startup(&lan, &config.device_exclusions)?;
+    dataplane::synchronize_startup(&lan)?;
     network::cleanup_dns_flows_on(&lan.device, dns_listen.port())?;
+    let config = config::load_committed(&args.config)?;
+    config::sync_committed(&args.config)?;
     let geodata = Arc::new(GeoData::load_with_limits(
         &args.geosite,
         &args.geoip,
@@ -242,9 +248,10 @@ async fn run(args: Args, limits: ResourceLimits) -> Result<()> {
     let tls_config =
         axum_server::tls_openssl::OpenSSLConfig::from_pem_file(&args.tls_cert, &args.tls_key)?;
     if let Err(error) = controller::reconcile_locked(&state, &startup_apply) {
-        error!(%error, "network recovery failed; forwarding remains guarded, panel available for diagnostics");
+        error!(%error, "network recovery failed; using Direct while retrying");
     }
     drop(startup_apply);
+    tokio::spawn(reachability::monitor(state.clone()));
     tokio::spawn(managed::maintain_active_core(state.clone()));
     info!(health = %args.listen, https = %args.https_listen, tls_fingerprint, "Gofro agent started");
 

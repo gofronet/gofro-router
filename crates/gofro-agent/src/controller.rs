@@ -4,7 +4,7 @@ mod servers;
 
 #[cfg(test)]
 pub(crate) use mode::reconcile;
-pub(crate) use mode::{reconcile_locked, set_mode};
+pub(crate) use mode::{active_server, reconcile_locked, set_mode};
 pub(crate) use routing::update_routing;
 pub(crate) use servers::{
     add_server, delete_server, import_server, renew_core, select_server, update_server,
@@ -102,8 +102,7 @@ fn update_config(
         .routing
         .write()
         .map_err(|_| anyhow!("routing lock poisoned"))?;
-    // An install failure must never enter rollback: no mutation was protected.
-    install_guard(state, &config.device_exclusions)?;
+    enter_direct(state)?;
     let result = (|| {
         if matches!(change, Change::Network) {
             external("network", || mode::apply_network(state, &next))?;
@@ -135,12 +134,14 @@ fn update_config(
         if let Err(rollback) = rollback {
             state.routing_degraded.store(true, Ordering::Relaxed);
             return Err(anyhow!(
-                "configuration update failed: {error:#}; rollback failed: {rollback:#}; forwarding guard remains installed"
+                "configuration update failed: {error:#}; rollback failed: {rollback:#}; using Direct"
             ));
         }
-        return match clear_guard(state) {
+        return match finish_apply(state) {
             Ok(()) => Err(error),
-            Err(guard) => Err(anyhow!("configuration update failed: {error:#}; {guard:#}")),
+            Err(repair) => Err(anyhow!(
+                "configuration update failed: {error:#}; {repair:#}"
+            )),
         };
     }
     let exclusions_changed = config.device_exclusions != next.device_exclusions;
@@ -149,10 +150,10 @@ fn update_config(
     state.fake_dns.set_vpn_enabled(config.vpn_enabled);
     let finish = (|| {
         if exclusions_changed {
-            publish_exclusions(state, &config.device_exclusions)?;
+            publish_exclusions(&config.device_exclusions)?;
             external("dns-cleanup", || crate::network::cleanup_dns_flows(state))?;
         }
-        clear_guard(state)
+        finish_apply(state)
     })();
     finish.map_err(|error| committed_failure(state, &config, error, false))
 }
@@ -168,15 +169,13 @@ fn committed_failure(
         if sync_required {
             external("sync", || crate::config::sync_committed(&state.config_path))?;
         }
-        publish_exclusions(state, &config.device_exclusions)
+        publish_exclusions(&config.device_exclusions)
     })();
     if let Err(repair) = repair {
         error = error.context(format!("committed publication repair failed: {repair:#}"));
-        // The old routing set may still exempt removed devices. Revoke their
-        // forwarding independently, without reverting the published intent.
-        if let Err(guard) = install_guard(state, &config.device_exclusions) {
-            error = error.context(format!("committed forwarding guard failed: {guard:#}"));
-        }
+    }
+    if let Err(fallback) = enter_direct(state) {
+        error = error.context(format!("Direct transition failed: {fallback:#}"));
     } else if let Err(cleanup) =
         external("dns-cleanup", || crate::network::cleanup_dns_flows(state))
     {
@@ -185,17 +184,13 @@ fn committed_failure(
     error.context(crate::managed::CommittedRefreshFailed)
 }
 
-fn install_guard(state: &AppState, exclusions: &[crate::model::MacAddress]) -> Result<()> {
-    external("guard", || dataplane::install_guard(&state.lan, exclusions))?;
-    #[cfg(test)]
-    tests::record_kernel_exclusions("guard", exclusions);
-    Ok(())
+fn enter_direct(state: &AppState) -> Result<()> {
+    state.fake_dns.set_paths(false, false);
+    external("direct", || dataplane::synchronize_startup(&state.lan))
 }
 
-fn publish_exclusions(state: &AppState, exclusions: &[crate::model::MacAddress]) -> Result<()> {
-    external("publish", || {
-        dataplane::publish_exclusions(&state.lan, exclusions)
-    })?;
+fn publish_exclusions(exclusions: &[crate::model::MacAddress]) -> Result<()> {
+    external("publish", || dataplane::publish_exclusions(exclusions))?;
     #[cfg(test)]
     tests::record_kernel_exclusions("publish", exclusions);
     Ok(())
@@ -229,10 +224,15 @@ fn apply_policy(
     state.fake_dns.commit_targets(policy)
 }
 
-fn clear_guard(state: &AppState) -> Result<()> {
-    external("clear", dataplane::clear_guard).map_err(|error| {
+fn finish_apply(state: &AppState) -> Result<()> {
+    // The reachability monitor alone can enable forwarding into a tunnel.
+    external("ready", || {
+        anyhow::ensure!(dataplane::is_installed(), "routing table missing");
+        Ok(())
+    })
+    .map_err(|error| {
         state.routing_degraded.store(true, Ordering::Relaxed);
-        anyhow!("forwarding guard remains installed: {error:#}")
+        anyhow!("routing unavailable; using Direct: {error:#}")
     })
 }
 

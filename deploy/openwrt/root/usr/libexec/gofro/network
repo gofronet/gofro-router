@@ -75,7 +75,7 @@ firewall="$(uci show firewall)" || die 'cannot read firewall configuration'
 for section in $(printf '%s\n' "$firewall" | sed -n 's/^firewall\.\([^=]*\)=defaults$/\1/p'); do
 	for option in flow_offloading flow_offloading_hw; do
 		value="$(uci -q get "firewall.$section.$option" || true)"
-		case "$value" in ''|0|off|false|no) ;; *) die "fw4 $option is incompatible with Gofro's packet guard; disable it in OpenWrt before activation" ;; esac
+		case "$value" in ''|0|off|false|no) ;; *) die "fw4 $option bypasses Gofro routing; disable it in OpenWrt before activation" ;; esac
 	done
 done
 

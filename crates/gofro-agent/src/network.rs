@@ -69,6 +69,12 @@ pub(crate) fn cleanup_dns_flows(state: &AppState) -> Result<()> {
     cleanup_dns_flows_on(&state.lan.device, state.dns_listen.port())
 }
 
+pub(crate) fn retire_tunnel_flows(warp_only: bool) -> Result<()> {
+    run(Command::new("/usr/libexec/gofro/dns-flows")
+        .args(["retire", if warp_only { "warp" } else { "vpn" }]))?;
+    Ok(())
+}
+
 pub(crate) fn cleanup_dns_flows_on(lan_device: &str, dns_port: u16) -> Result<()> {
     cleanup_dns_flows_with(
         Path::new("/usr/libexec/gofro/dns-flows"),
@@ -155,7 +161,7 @@ pub(crate) fn start_and_select(state: &AppState, server: &ServerProfile) -> Resu
 }
 
 // procd may restart a crashed process, but only the controller under the
-// forwarding guard may select a profile. No extra copy on OpenWrt flash.
+// apply lock may select a profile. No extra copy on OpenWrt flash.
 fn core_configured() -> Result<bool> {
     if !Path::new(CORE_DIR).try_exists()? {
         return Ok(false);

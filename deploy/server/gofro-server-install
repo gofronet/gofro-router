@@ -66,7 +66,7 @@ curl --fail --silent --show-error --location --retry 3 --max-time 60 -o "$TMP/$M
 openssl pkeyutl -verify -pubin -inkey "$KEY" -rawin -in "$TMP/$MANIFEST" -sigfile "$TMP/$MANIFEST.sig" >/dev/null || die 'release signature is invalid'
 manifest_valid "$TMP/$MANIFEST" || die 'release manifest is invalid'
 version=$(jq -r .version "$TMP/$MANIFEST")
-[[ $version == 0.6.0 ]] || version_newer "$version" 0.6.0 || die 'a Core release is required'
+[[ $version == 0.6.0 ]] || version_newer "$version" 0.6.0 || die "a Core release is required (0.6.0 or newer; found $version)"
 if [[ $mode == update ]]; then
   installed=$(/opt/gofro-core/current/gofro-core --version)
   installed=${installed#gofro-core }

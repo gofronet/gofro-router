@@ -6,7 +6,7 @@ TMP="$(mktemp -d)"
 TMP="$(CDPATH='' cd "$TMP" && pwd -P)"
 cleanup() {
 	status=$?
-	if [ "$status" = 0 ]; then guard_untouched || status=1; fi
+	if [ "$status" = 0 ]; then check_direct || status=1; fi
 	if [ "$status" != 0 ]; then
 		printf 'FAIL fixture: %s\n' "${FS:-initialization}" >&2
 		if [ -f "${FS:-}/output" ]; then cat "$FS/output" >&2; fi
@@ -18,14 +18,13 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 export FS
 
-guard_untouched() {
+check_direct() {
 	[ ! -e "$FS/early-tls" ] || return 1
 	# Every fresh fixture starts like native OpenWrt: no stat until apk installs it.
 	[ ! -e "$FS/early-stat" ] || return 1
-	if [ -e "$FS/expected-guard" ]; then cmp "$FS/expected-guard" "$FS/runtime-guard" || return 1
-	else [ ! -e "$FS/runtime-guard" ] || return 1; fi
-	if grep '^nft:' "$FS/commands" | grep -Ev '^nft:(list tables|-s list chain inet gofro_guard gofro_guard|-c -f -|-f -)$'; then
-		printf 'FAIL: installer/recovery attempted independent nft guard control\n' >&2
+	[ ! -e "$FS/runtime-guard" ] && [ ! -L "$FS/etc/rc.d/S18gofro-guard" ] || return 1
+	if grep '^nft:' "$FS/commands" | grep -Ev '^nft:(list tables|(delete|destroy) table inet gofro_guard)$'; then
+		printf 'FAIL: installer/recovery changed unrelated firewall state\n' >&2
 		return 1
 	fi
 }
@@ -46,7 +45,7 @@ copy_script() {
 }
 
 fresh() {
-	[ -z "${FS:-}" ] || guard_untouched
+	[ -z "${FS:-}" ] || check_direct
 	FS=$TMP/$1
 	mkdir -p "$FS/bin" "$FS/uci" "$FS/etc/config" "$FS/etc/gofro" "$FS/etc/init.d" "$FS/etc/rc.d" \
 		"$FS/proc/sys/kernel/random" "$FS/tmp" "$FS/usr/lib" "$FS/bundle/root/usr/bin" \
@@ -68,14 +67,9 @@ fresh() {
 	copy_script "$SOURCE/install.sh" "$FS/bundle/install.sh"
 	for name in gofro-setup gofro-update; do copy_script "$SOURCE/root/usr/sbin/$name" "$FS/bundle/root/usr/sbin/$name"; done
 	copy_script "$SOURCE/root/usr/libexec/gofro/transaction" "$FS/bundle/root/usr/libexec/gofro/transaction"
-	copy_script "$SOURCE/root/usr/libexec/gofro/guard" "$FS/bundle/root/usr/libexec/gofro/guard"
-	for name in gofro-finalize gofro-recover gofro-guard; do
+	copy_script "$SOURCE/root/usr/libexec/gofro/direct" "$FS/bundle/root/usr/libexec/gofro/direct"
+	for name in gofro-finalize gofro-recover; do
 		copy_script "$SOURCE/root/etc/init.d/$name" "$FS/bundle/root/etc/init.d/$name"
-		if [ "$name" = gofro-guard ]; then
-			# Model rc.common enable, but run the actual service body for boot/start/stop.
-			# shellcheck disable=SC2016
-			printf '\ncase "$1" in enable) printf "gofro-guard:enable\\n" >> "$FS/commands"; [ ! -e "$FS/guard-enable-fail" ] || exit 1; ln -sf "$FS/etc/init.d/gofro-guard" "$FS/etc/rc.d/S18gofro-guard"; exit ;; enabled) [ -L "$FS/etc/rc.d/S18gofro-guard" ]; exit ;; boot) start; exit ;; esac\n' >> "$FS/bundle/root/etc/init.d/$name"
-		fi
 		# shellcheck disable=SC2016
 		printf '\ncase "$1" in enable|disable) exit 0 ;; esac\n"$@"\n' >> "$FS/bundle/root/etc/init.d/$name"
 	done
@@ -198,7 +192,7 @@ core_previous() {
 	old=$FS/usr/lib/gofro/releases/0.6.0
 	mv "$FS/usr/lib/gofro/releases/0.6.1" "$old"
 	ln -sfn "$old" "$FS/usr/lib/gofro/current"
-	for path in usr/libexec/gofro/guard usr/libexec/gofro/dns-flows etc/init.d/gofro-guard; do
+	for path in usr/libexec/gofro/direct usr/libexec/gofro/dns-flows; do
 		ln -sf "$old/$path" "$FS/$path"
 	done
 	printf '0.6.0\n' > "$FS/etc/gofro/version"
@@ -260,6 +254,12 @@ upgrade() {
 	: > "$FS/commands"
 	: > "$FS/services"
 }
+upgrade bad-controller
+: > "$FS/reject-controller"
+fails sh "$FS/bundle/install.sh" --update
+grep -Fq 'cannot load the current controller' "$FS/output"
+[ ! -s "$FS/services" ] && [ "$(readlink "$FS/usr/lib/gofro/current")" = "$old" ]
+echo 'PASS invalid controller rejected by the candidate before service shutdown'
 for service in agent core; do
 	upgrade "stop-$service"
 	FAIL_MATCH="gofro-$service:stop"; export FAIL_MATCH
@@ -330,9 +330,9 @@ for failure in partial-uci interrupted finalize finalize-write finalize-publishe
 	sh "$FS/bundle/install.sh" > "$FS/retry-output" 2>&1
 	[ "$(cat "$FS/etc/gofro/version")" = 0.6.1 ]
 	[ ! -e "$FS/etc/gofro/install-pending" ]
-	[ -L "$FS/etc/rc.d/S18gofro-guard" ]
-	[ "$(cat "$FS/etc/gofro/guard-device")" = br-old ]
-	[ "$(find "$FS/etc/gofro/guard-device" -type f -perm 0600)" = "$FS/etc/gofro/guard-device" ]
+	[ ! -L "$FS/etc/rc.d/S18gofro-guard" ]
+	[ "$(cat "$FS/etc/gofro/lan-device")" = br-old ]
+	[ "$(find "$FS/etc/gofro/lan-device" -type f -perm 0600)" = "$FS/etc/gofro/lan-device" ]
 	[ ! -e "$FS/etc/gofro/routing-legacy.json" ]
 	[ ! -e "$FS/at-new-history" ]
 	[ "$(cat "$FS/etc/gofro/onboarding-state")" = admin ]
@@ -348,13 +348,11 @@ for failure in partial-uci interrupted finalize finalize-write finalize-publishe
 	printf 'PASS setup %s failure retains ownership and installer retry completes\n' "$failure"
 done
 
-for failure in enable network arm persist mode tls; do
-	fresh "setup-guard-$failure"
+for failure in network cleanup mode tls; do
+	fresh "setup-direct-$failure"
 	case "$failure" in
-		enable) : > "$FS/guard-enable-fail" ;;
 		network) FAIL_MATCH='network:' ;;
-		arm) FAIL_MATCH='nft:-c -f -' ;;
-		persist) FAIL_MATCH="chown:0:0 $FS/etc/gofro" ;;
+		cleanup) FAIL_MATCH='dns-flows:retire vpn' ;;
 		mode) FAIL_MATCH='mode:check br-old 192.168.8.0/24' ;;
 		tls) FAIL_MATCH='gofro-agent:--https-listen 192.168.8.1:8443 --init-security' ;;
 	esac
@@ -365,15 +363,12 @@ for failure in enable network arm persist mode tls; do
 	if [ "$failure" != tls ]; then
 		if grep -q '^gofro-agent:.*--init-security' "$FS/commands"; then exit 1; fi
 	fi
-	if [ "$failure" != enable ]; then [ -L "$FS/etc/rc.d/S18gofro-guard" ]; fi
-	case "$failure" in mode|tls) [ "$(cat "$FS/etc/gofro/guard-device")" = br-old ] ;; esac
-	if [ "$failure" = persist ]; then grep -q 'boot guard is not persisted' "$FS/output"; fi
+	check_direct
+	case "$failure" in mode|tls) [ "$(cat "$FS/etc/gofro/lan-device")" = br-old ] ;; esac
 	unset FAIL_MATCH
-	rm -f "$FS/guard-enable-fail"
 	sh "$FS/bundle/install.sh" > "$FS/output" 2>&1
 	[ "$(cat "$FS/etc/gofro/version")" = 0.6.1 ]
-	[ -L "$FS/etc/rc.d/S18gofro-guard" ]
-	[ "$(cat "$FS/etc/gofro/guard-device")" = br-old ]
-	[ ! -e "$FS/runtime-guard" ]
-	printf 'PASS setup guard %s failure retains ownership and retries without early TLS\n' "$failure"
+	check_direct
+	[ "$(cat "$FS/etc/gofro/lan-device")" = br-old ]
+	printf 'PASS setup %s failure leaves Direct and retries without early TLS\n' "$failure"
 done

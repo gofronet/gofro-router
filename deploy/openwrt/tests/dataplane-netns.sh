@@ -4,7 +4,7 @@ set -eu
 # Isolated Ethernet/PPPoE-device simulation, NOT PPPoE negotiation.
 # Fixtures come from emit_netns_fixtures, never a substitute classifier.
 # Contract: routing.nft = VPN on/rules; all.nft = VPN on/all;
-# off.nft = VPN off/rules; guard.nft = render_guard, all with lan0/5353
+# off.nft = VPN off/rules; live/direct = lease renew/withdraw, all with lan0/5353
 # and the emitter's existing direct fake-IP mapping. Missing coverage is fatal.
 ROOT="$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd)"
 case "${1:-}" in
@@ -21,7 +21,7 @@ case "${1:-}" in
 			GOFRO_NFT_FIXTURE_DIR="$FIXTURES" cargo test --offline --locked -p gofro-agent \
 				dataplane::tests::emit_netns_fixtures -- --exact --ignored
 		)
-		for fixture in routing all off guard excluded guard-excluded publish-excluded publish-empty; do
+		for fixture in routing all off live direct excluded vpn-only publish-excluded publish-empty; do
 			[ -s "$FIXTURES/$fixture.nft" ] || {
 				printf 'FAIL: renderer fixture missing: %s.nft\n' "$fixture" >&2; exit 1;
 			}
@@ -48,7 +48,7 @@ esac
 for command in ip nft python3 sysctl conntrack jsonfilter; do
 	command -v "$command" >/dev/null || { printf 'missing required command: %s\n' "$command" >&2; exit 1; }
 done
-for fixture in routing all off guard excluded guard-excluded publish-excluded publish-empty; do
+for fixture in routing all off live direct excluded vpn-only publish-excluded publish-empty; do
 	[ -s "${FIXTURES:?}/$fixture.nft" ] || { printf 'missing fixture: %s.nft\n' "$fixture" >&2; exit 1; }
 done
 
@@ -124,7 +124,6 @@ ip -n "$r" route replace default via 192.0.2.2 dev pppoe-wan mtu 1492
 ip -n "$r" rule add pref 80 fwmark 0x10000/0x30000 lookup main
 ip -n "$r" rule add pref 81 fwmark 0x20000/0x30000 lookup 100
 ip -n "$r" route replace default dev gt0 table 100 metric 10 proto 186 mtu 1500
-ip -n "$r" route replace unreachable default table 100 metric 32767 proto 186
 ip -n "$r" route replace 192.168.0.0/24 dev lan0 table 100 proto 186 mtu 1500
 
 python3 - "$r" "$c" "$w" "$v" "$e" "$FIXTURES" "$ROOT/deploy/openwrt/root/usr/libexec/gofro/dns-flows" <<'PY'
@@ -133,6 +132,7 @@ import pathlib
 import select
 import subprocess
 import sys
+import time
 
 r, c, w, v, e, fixtures, dns_flows = sys.argv[1:]
 processes = []
@@ -146,11 +146,25 @@ def run(ns, *args, **kwargs):
 def nft(script):
     run(r, "nft", "-f", "-", input=script)
 
+renew_at = None
+
+def renew():
+    global renew_at
+    if renew_at is not None and time.monotonic() >= renew_at:
+        run(r, "nft", "-f", str(pathlib.Path(fixtures) / "vpn-only.nft"))
+        renew_at = time.monotonic() + 2
+
 def load(name):
+    global renew_at
     print("Loading rendered fixture:", name, flush=True)
     path = str(pathlib.Path(fixtures) / (name + ".nft"))
     run(r, "nft", "--check", "-f", path)
     run(r, "nft", "-f", path)
+    if name == "direct":
+        renew_at = None
+    elif name in ("routing", "all", "off", "excluded", "vpn-only"):
+        renew_at = 0
+        renew()
 
 def counter(name):
     data = json.loads(run(r, "nft", "-j", "list", "counter", "inet", "observe", name,
@@ -225,6 +239,7 @@ source_port = 30000
 def probe(ns, address, expected, port=8080):
     global source_port, traffic_checks
     for proto in ("tcp", "udp"):
+        renew()
         source_port += 1
         run(ns, "python3", "-c", client, address, str(port), proto, expected, str(source_port))
         traffic_checks += 1
@@ -254,6 +269,7 @@ for line in sys.stdin:
 
 def exchange(p, expected, reclassified=None, forbidden=None):
     global traffic_checks, udp_retries
+    renew()
     if reclassified:
         assert "udp" in p.args and forbidden, "NAT-switch retry is UDP-only and requires a leak check"
         leaked_before = counter(forbidden)
@@ -442,14 +458,16 @@ with socket.create_connection(("8.8.8.8", 8080), timeout=3) as s:
     before = counter("wan_leak")
     run(r, "ip", "link", "set", "gt0", "down")
     # Some kernels remove this route on link-down; others leave it linkdown.
-    # Model netifd withdrawal in either case without removing the sentinel.
+    # Model netifd withdrawal. A marked packet can still use the main table.
     run(r, "ip", "route", "flush", "table", "100", "dev", "gt0", "exact", "0.0.0.0/0")
     result = subprocess.run(["ip", "-n", r, "route", "get", "8.8.8.8", "mark", "0x20004"],
                             capture_output=True, text=True, timeout=5)
-    assert result.returncode != 0, result.stdout
+    assert result.returncode == 0 and "dev pppoe-wan" in result.stdout, result
+    load("direct")
+    # A TCP session cannot migrate between two different public IPs.
     exchange(established, "blocked")
-    probe(c, "8.8.8.8", "blocked")
-    assert counter("wan_leak") == before, "established/new VPN packets leaked through WAN"
+    probe(c, "8.8.8.8", "wan:")
+    assert counter("wan_leak") > before, "WAN fallback did not forward"
     probe(c, "198.18.0.1", "wan:")
     exchange(inbound, "lan:same-connection")
     run(r, "ip", "link", "set", "gt0", "up")
@@ -457,42 +475,41 @@ with socket.create_connection(("8.8.8.8", 8080), timeout=3) as s:
     run(r, "ip", "-6", "addr", "replace", "2001:db8:2::1/64", "dev", "gt0", "nodad")
     run(r, "ip", "route", "replace", "default", "dev", "gt0", "table", "100",
         "metric", "10", "proto", "186", "mtu", "1500")
+    load("vpn-only")
     probe(c, "8.8.8.8", "vpn:")
 
-    # Guard persists across classifier replacement and loss of the VPN rule.
-    # Test new AND established traffic, plus working local DNS/input.
-    print("PASS: gt0-down established/new VPN traffic cannot leak WAN; direct and WAN DNAT still work", flush=True)
+    print("PASS: gt0 withdrawal falls back to WAN and preserves inbound DNAT", flush=True)
     mode_flow = start(c, hold, "8.8.8.8", "8080", "", "udp", "31000")
     exchange(mode_flow, "vpn:same-connection")
     for next_mode in ("off", "routing"):
         transition = start(w, hold, "192.0.2.1", "18080", "9.9.9.9")
         exchange(transition, "lan:same-connection")
-        load("guard")
+        load("direct")
         before = counter("forwarded")
-        probe(c, "8.8.8.8", "blocked")
+        probe(c, "8.8.8.8", "wan:")
         run(r, "ip", "rule", "del", "pref", "81")
-        probe(c, "8.8.8.8", "blocked")
-        exchange(transition, "blocked")
-        exchange(mode_flow, "blocked")
-        load(next_mode)
-        exchange(mode_flow, "blocked")
-        probe(c, "198.51.100.2", "blocked")
-        probe(c, "198.18.0.1", "blocked")
-        probe(c, "2001:db8:2::2", "blocked")
-        probe(c, "1.1.1.1", "fake-dns:", 53)
+        probe(c, "8.8.8.8", "wan:")
+        exchange(transition, "lan:same-connection")
+        exchange(mode_flow, "wan:same-connection")
+        run(r, "nft", "-f", str(pathlib.Path(fixtures) / (next_mode + ".nft")))
+        exchange(mode_flow, "wan:same-connection")
+        probe(c, "198.51.100.2", "wan:")
+        probe(c, "198.18.0.1", "wan:")
+        probe(c, "2001:db8:2::2", "ipv6:")
+        probe(c, "1.1.1.1", "upstream:", 53)
         probe(r, "1.1.1.1", "upstream:", 53)
-        probe(c, "2001:db8:2::2", "fake-dns:", 53)
+        probe(c, "2001:db8:2::2", "upstream6:", 53)
         probe(r, "2001:db8:2::2", "upstream6:", 53)
         probe(c, "2001:db8:1::1", "lan6:", 546)
-        assert counter("forwarded") == before, "transition guard allowed LAN egress"
+        assert counter("forwarded") > before, "transition broke LAN egress"
         run(r, "ip", "rule", "add", "pref", "81", "fwmark", "0x20000/0x30000", "lookup", "100")
-        nft("destroy table inet gofro_guard\n")
+        load("vpn-only")
         mode_counter = "mode_direct" if next_mode == "off" else "mode_vpn"
         before = counter(mode_counter)
         exchange(mode_flow, ("wan:" if next_mode == "off" else "vpn:") + "same-connection",
                  mode_counter, "mode_vpn_egress" if next_mode == "off" else "mode_wan_egress")
         assert counter(mode_counter) > before, "same conntrack tuple was not reclassified"
-        # No traffic from this originally direct tuple during the guard/config
+        # No traffic from this originally direct tuple during the configuration
         # window: its first packet after the change must not reuse stale ct marks.
         before = counter("original_direct")
         exchange(direct_flow, "wan:same-connection", "original_direct", "original_vpn_egress")
@@ -506,7 +523,7 @@ with socket.create_connection(("8.8.8.8", 8080), timeout=3) as s:
         before = counter("ipv6_leak")
         probe(c, "2001:db8:2::2", "ipv6:" if next_mode == "off" else "blocked")
         assert (counter("ipv6_leak") > before) == (next_mode == "off"), "IPv6 mode transition leak"
-        print("PASS: guarded transition to", next_mode, "with two persistent UDP tuples (one idle) and original WAN TCP connection", flush=True)
+        print("PASS: transition via Direct to", next_mode, "with two persistent UDP tuples (one idle) and original WAN TCP connection", flush=True)
 
     assert counter("direct") > 0 and counter("vpn") > 0, "mark assertions were not exercised"
     assert counter("bad_meta") == 0, "unrelated packet mark bits were clobbered"
@@ -531,9 +548,7 @@ add element inet gofro_routing fake_block { 198.18.0.3 }
 
     for mode in ("excluded", "all"):
         load(mode)
-        load("guard-excluded")
         publish("publish-excluded")
-        nft("destroy table inet gofro_guard\n")
         cached()
         for address in ("8.8.8.8", "203.0.113.2", "198.18.0.1", "198.18.0.2", "198.18.0.3"):
             probe(e, address, "wan:")
@@ -568,17 +583,19 @@ add element inet gofro_routing fake_block { 198.18.0.3 }
     # Refresh return neighbors after the deliberate identity swap, never enforcement.
     run(r, "ip", "neigh", "flush", "dev", "lan0")
     run(r, "ip", "-6", "neigh", "flush", "dev", "lan0")
-    load("guard-excluded")
+    # Stop renewal, without manually removing the permission or the table.
+    renew_at = None
+    time.sleep(6.2)
     run(r, "ip", "link", "set", "gt0", "down")
     run(r, "ip", "route", "flush", "table", "100", "dev", "gt0", "exact", "0.0.0.0/0")
-    for ns, expected in ((e, "wan:"), (c, "blocked")):
+    for ns, expected in ((e, "wan:"), (c, "wan:")):
         probe(ns, "8.8.8.8", expected)
         probe(ns, "203.0.113.2", expected)
-        probe(ns, "2001:db8:ff::2", "wan6:" if ns == e else "blocked")
-    print("PASS: changed IP unchanged MAC, changed MAC same IP, tunnel down AND forward guard installed", flush=True)
-    nft("destroy table inet gofro_guard\n")
+        probe(ns, "2001:db8:ff::2", "wan6:")
+    print("PASS: changed IP and MAC, expired permission gives both clients Direct IPv4 and IPv6", flush=True)
     run(r, "ip", "link", "set", "gt0", "up")
     run(r, "ip", "route", "replace", "default", "dev", "gt0", "table", "100", "metric", "10", "proto", "186")
+    load("vpn-only")
 
     # Four persistent native DNS tuples must own the stable bit BEFORE exempt return.
     flows = []
@@ -600,9 +617,7 @@ add element inet gofro_routing fake_block { 198.18.0.3 }
     control = start(e, hold, "8.8.8.8", "8080", "", "udp", "32001")
     exchange(control, "wan:same-connection")
     control_before = run(r, "conntrack", "-L", "-p", "udp", "--sport", "32001", "-o", "id", capture_output=True).stdout
-    load("guard-excluded")
     publish("publish-empty")
-    nft("destroy table inet gofro_guard\n")
     native_before = counter("native_dns")
     for family in ("ipv4", "ipv6"):
         remaining = "".join(run(r, "conntrack", "-L", "-f", family, "-p", proto, "--orig-port-dst", "53", "--mark", "0x40000000/0x40000000", capture_output=True).stdout for proto in ("udp", "tcp"))
@@ -619,9 +634,7 @@ add element inet gofro_routing fake_block { 198.18.0.3 }
             redirected_tcp.append(redirected)
     probe(e, "8.8.8.8", "vpn:")
     assert counter("native_dns") == native_before, "removed exclusion leaked persistent/new DNS to native WAN"
-    load("guard-excluded")
     publish("publish-excluded")
-    nft("destroy table inet gofro_guard\n")
     for p in redirected_tcp:
         exchange(p, "blocked")
     for p, proto, address, label in flows:

@@ -12,7 +12,7 @@ const PANEL_PORTS: PanelPorts = PanelPorts {
 };
 
 #[test]
-fn warp_uses_the_existing_vpn_table_but_never_a_direct_or_stale_nat_exit() {
+fn warp_needs_a_live_alias_and_otherwise_uses_direct() {
     assert_eq!(WARP_MARK & 0x30000, VPN_MARK);
     let lan = LanContext {
         device: "lan0".into(),
@@ -66,66 +66,24 @@ fn warp_uses_the_existing_vpn_table_but_never_a_direct_or_stale_nat_exit() {
                 script
                     .contains("ct reply ip daddr 10.202.1.0/24 meta mark & 0x70000 != 393216 drop")
             );
-            assert!(
-                script.contains("gofro_ipv6"),
-                "WARP intent must not leak over IPv6 with VPN off"
-            );
-            let expected = if ready { WARP_MARK } else { BLOCK_MARK };
+            assert_eq!(script.contains("gofro_ipv6"), enabled);
+            assert!(script.contains("iifname != @warp_live meta mark & 0x70000 == 393216 meta mark set (meta mark & 0xfff8ffff) | 65536 return"));
+            assert!(script.contains("ct status confirmed ct status snat oifname != \"gt0\""));
+            assert!(script.contains("0x50000 counter name stale_nat drop"));
+            let expected = if ready { WARP_MARK } else { DIRECT_MARK };
             assert!(script.contains(&format!(
                 "meta mark & 0x70000 == 0 meta mark set (meta mark & 0xfff8ffff) | {expected}"
             )));
             if ready {
                 assert!(script.contains("postrouting priority 99"));
-                assert!(script.contains("393216 oifname != \"gt0\" drop"));
+                assert!(script.contains("393216 ct reply ip daddr != 10.202.1.2 ct mark set"));
             }
         }
     }
     assert_eq!(
         effective_target(RouteTarget::Warp, false),
-        RouteTarget::Block
+        RouteTarget::Direct
     );
-}
-
-#[test]
-#[ignore = "emits DNS egress fixtures for the real-agent namespace regression"]
-fn emit_dns_egress_fixtures() {
-    let directory = env::var("GOFRO_NFT_FIXTURE_DIR").unwrap();
-    let lan = LanContext {
-        device: "lan0".into(),
-        address: "192.168.0.1".parse().unwrap(),
-        subnet: "192.168.0.0/24".parse().unwrap(),
-    };
-    let policy = RoutingPolicy::compile(
-        RoutingConfig {
-            domain_rules: vec![],
-            ip_rules: vec![],
-            ..RoutingConfig::default()
-        },
-        Arc::new(GeoData::default()),
-    )
-    .unwrap();
-    for (name, enabled, warp_source) in [
-        ("dns-egress", true, Some("10.202.1.2".parse().unwrap())),
-        ("dns-egress-no-alias", true, None),
-        ("dns-egress-off", false, Some("10.202.1.2".parse().unwrap())),
-    ] {
-        fs::write(
-            format!("{directory}/{name}.nft"),
-            render_with_exclusions(
-                &lan,
-                5353,
-                VpnEgress {
-                    enabled,
-                    warp_source,
-                },
-                &policy,
-                &[],
-                PANEL_PORTS,
-                &[],
-            ),
-        )
-        .unwrap();
-    }
 }
 
 #[test]
@@ -307,54 +265,41 @@ fn full_exclusions_precede_all_policy_and_dns_redirect_but_preserve_dnat_and_vip
 }
 
 #[test]
-fn cold_guard_and_atomic_publication_cover_add_remove_and_legacy_tables() {
+fn only_renewed_permissions_enable_the_policy_and_warp() {
     let lan = LanContext {
         device: "br-home".into(),
         address: "192.168.4.1".parse().unwrap(),
         subnet: "192.168.4.0/24".parse().unwrap(),
     };
-    let mac = "02:ab:cd:ef:00:01".parse().unwrap();
-    let empty = render_guard_with_exclusions(&lan, &[]);
-    let chain = empty
-        .lines()
-        .filter(|line| line.contains("add chain") || line.contains("add rule"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(
-        chain,
-        "add chain inet gofro_guard gofro_guard { type filter hook forward priority filter; policy accept; }\nadd rule inet gofro_guard gofro_guard iifname \"br-home\" oifname != \"br-home\" drop"
-    );
-    let cold = render_startup(&lan, &[mac], false, false).unwrap();
-    assert!(cold.contains("oifname != \"br-home\" ether saddr != @device_exclusions drop"));
-    assert!(!cold.contains("gofro_routing"));
-    assert!(render_startup(&lan, &[mac], true, false).is_err());
-    assert!(render_startup(&lan, &[], true, false).is_ok());
-    for exclusions in [vec![mac], vec![]] {
-        let publish = render_publish_exclusions(&lan, &exclusions);
-        assert_eq!(
-            render_startup(&lan, &exclusions, true, true).unwrap(),
-            publish
-        );
-        assert!(publish.starts_with("flush set inet gofro_routing device_exclusions\n"));
-        assert!(publish.contains("destroy table inet gofro_guard\n"));
-        assert_eq!(
-            publish.contains("ether saddr != @device_exclusions"),
-            !exclusions.is_empty()
-        );
+    for policy in [false, true] {
+        for warp in [false, true] {
+            let script = render_refresh(&lan, policy, warp);
+            for (name, active) in [("policy_live", policy), ("warp_live", policy && warp)] {
+                assert!(script.contains(&format!("flush set inet gofro_routing {name}\n")));
+                assert_eq!(
+                    script.contains(&format!(
+                        "add element inet gofro_routing {name} {{ \"br-home\" }}"
+                    )),
+                    active
+                );
+            }
+            assert!(!script.contains("fake_to_real"));
+        }
     }
 }
 
 #[test]
-fn startup_does_not_mistake_a_placeholder_set_for_an_upgraded_table() {
-    use serde_json::json;
-    let mut entries = vec![json!({"set": {"name": "device_exclusions", "type": "ether_addr"}})];
-    assert!(!has_exclusion_return(&entries, "gofro_mark"));
-    entries.push(json!({"rule": {"chain": "gofro_mark", "expr": [
-        {"match": {"op": "==", "left": {"payload": {"protocol": "ether", "field": "saddr"}}, "right": "@device_exclusions"}},
-        {"return": null}
-    ]}}));
-    assert!(has_exclusion_return(&entries, "gofro_mark"));
-    assert!(!has_exclusion_return(&entries, "gofro_dns"));
+fn exclusion_publication_cannot_activate_a_path() {
+    let mac = "02:ab:cd:ef:00:01".parse().unwrap();
+    for exclusions in [vec![mac], vec![]] {
+        let publish = render_publish_exclusions(&exclusions);
+        assert!(publish.starts_with("flush set inet gofro_routing device_exclusions\n"));
+        assert!(!publish.contains("_live"));
+        assert_eq!(
+            publish.contains("02:ab:cd:ef:00:01"),
+            !exclusions.is_empty()
+        );
+    }
 }
 
 #[test]
@@ -516,9 +461,19 @@ fn renders_kernel_only_split_routing() {
     assert!(script.contains("gofro_ipv6"));
     assert!(!script.contains("gofro_routing mark"));
     assert!(script.contains("dnat ip to ip daddr map @fake_to_real"));
-    let guard = render_guard(&lan);
-    assert!(guard.contains("table inet gofro_guard"));
-    assert!(guard.contains("iifname \"br-home\" oifname != \"br-home\" drop"));
+    assert!(!script.contains("gofro_guard"));
+    assert_eq!(script.matches("flags timeout; timeout 6s;").count(), 2);
+    assert!(!script.contains("add element inet gofro_routing policy_live"));
+    assert!(script.find("iifname != @policy_live meta mark").unwrap() < local);
+    assert!(
+        script
+            .find("gofro_dns iifname != @policy_live return")
+            .unwrap()
+            < script.find("udp dport 53 redirect").unwrap()
+    );
+    assert!(script.contains(
+        "iifname @policy_live ether saddr != @device_exclusions meta nfproto ipv6 reject"
+    ));
 }
 
 #[test]
@@ -755,7 +710,6 @@ fn emit_netns_fixtures() {
         render(&lan, 5353, true, &policy, &mappings, PANEL_PORTS),
     )
     .unwrap();
-    fs::write(format!("{directory}/guard.nft"), render_guard(&lan)).unwrap();
     let exclusions = ["02:00:00:00:00:02".parse().unwrap()];
     for (name, script) in [
         (
@@ -773,15 +727,11 @@ fn emit_netns_fixtures() {
                 &exclusions,
             ),
         ),
-        (
-            "guard-excluded",
-            render_guard_with_exclusions(&lan, &exclusions),
-        ),
-        (
-            "publish-excluded",
-            render_publish_exclusions(&lan, &exclusions),
-        ),
-        ("publish-empty", render_publish_exclusions(&lan, &[])),
+        ("live", render_refresh(&lan, true, true)),
+        ("direct", render_refresh(&lan, false, false)),
+        ("vpn-only", render_refresh(&lan, true, false)),
+        ("publish-excluded", render_publish_exclusions(&exclusions)),
+        ("publish-empty", render_publish_exclusions(&[])),
     ] {
         fs::write(format!("{directory}/{name}.nft"), script).unwrap();
     }

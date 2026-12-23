@@ -10,7 +10,6 @@ sed -n \
 	-e '/^valid_version() {$/,/^}$/p' \
 	-e '/^version_newer() {$/,/^}$/p' \
 	-e '/^write_public_key() {$/,/^}$/p' \
-	-e '/^route_release_assets() {$/,/^}$/p' \
 	-e '/^release_metadata() {$/,/^}$/p' \
 	-e '/^download_asset() {$/,/^}$/p' \
 	-e '/^platform_for() {$/,/^}$/p' \
@@ -54,17 +53,12 @@ enough_memory unknown && exit 1
 write_public_key "$TMP/update-public.pem"
 cmp "$TMP/update-public.pem" "$ROOT/deploy/openwrt/update-public.pem"
 
-ip() { printf '%s\n' "$*" >> "$TMP/ip.log"; }
-uci() { printf '%s\n' gt0; }
-export mode=update
 export DEFAULT_BASE_URL=https://github.com/gofronet/gofro-router/releases/latest/download
 export BASE_URL=$DEFAULT_BASE_URL
-export GITHUB_ASSETS_CIDR=185.199.108.0/22
-ASSET_ROUTE=
-route_release_assets
-[ "$ASSET_ROUTE" = gt0 ]
-grep -Fxq 'link show gt0' "$TMP/ip.log"
-grep -Fxq 'route add 185.199.108.0/22 dev gt0' "$TMP/ip.log"
+if grep -Eq '(^|[[:space:]])ip (-4 )?(route|rule) (add|del|replace)' "$ROOT/deploy/openwrt/root/usr/sbin/gofro-update"; then
+	echo 'the updater must not override Direct routing' >&2
+	exit 1
+fi
 
 # Public downloads use the API, not the blocked github.com redirect. Fixture
 # parsing mirrors native jsonfilter; the same selector is exercised on OpenWrt.

@@ -10,7 +10,7 @@ fn total_kib(meminfo: &str) -> Option<usize> {
 
 fn check_core_memory(meminfo: &str) -> Result<()> {
     // The new client and nft's full policy transaction coexist during a switch.
-    // Refuse before disturbing the active peer or installing a forwarding guard.
+    // Refuse before disturbing the active peer or changing routing.
     let total = total_kib(meminfo).context("Не удалось определить объём памяти роутера")?;
     ensure!(
         total >= 80 * 1024,

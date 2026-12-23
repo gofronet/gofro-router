@@ -20,12 +20,11 @@ pub(crate) const DIRECT_MARK: u32 = 0x10000;
 pub(crate) const VPN_MARK: u32 = 0x20000;
 pub(crate) const BLOCK_MARK: u32 = 0x30000;
 // Keep the VPN bits unchanged: the existing 0x20000/0x30000 policy rule also
-// sends 0x60000 to the fail-closed VPN table. The extra bit selects VPS egress.
+// sends 0x60000 to the VPN table. The extra bit selects VPS egress.
 pub(crate) const WARP_MARK: u32 = 0x60000;
 const GOFRO_MARK_MASK: &str = "0x70000";
 const KEEP_FOREIGN_MARKS: &str = "0xfff8ffff";
 const TABLE: &str = "gofro_routing";
-const GUARD_TABLE: &str = "gofro_guard";
 const FAKE_TARGET_SETS: [(RouteTarget, &str); 4] = [
     (RouteTarget::Direct, "fake_direct"),
     (RouteTarget::Vpn, "fake_vpn"),
@@ -56,7 +55,7 @@ impl VpnEgress {
 
     fn target(self, target: RouteTarget) -> RouteTarget {
         if target == RouteTarget::Warp && self.warp_source.is_none() {
-            RouteTarget::Block
+            RouteTarget::Direct
         } else {
             effective_target(target, self.enabled)
         }
@@ -90,31 +89,26 @@ pub(crate) fn apply(
     ))
 }
 
-pub(crate) fn install_guard(lan: &LanContext, exclusions: &[MacAddress]) -> Result<()> {
-    run_nft(&render_guard_with_exclusions(lan, exclusions))
+// The kernel expires both permissions even if procd, the agent or the
+// monitoring task stops. Leave fake_to_real intact for cached DNS answers.
+pub(crate) fn refresh(lan: &LanContext, live: bool, warp: bool) -> Result<()> {
+    run_nft(&render_refresh(lan, live, warp))
 }
 
-#[cfg(test)]
-fn render_guard(lan: &LanContext) -> String {
-    render_guard_with_exclusions(lan, &[])
-}
-
-fn render_guard_with_exclusions(lan: &LanContext, exclusions: &[MacAddress]) -> String {
-    let condition = if exclusions.is_empty() {
-        ""
-    } else {
-        "ether saddr != @device_exclusions "
-    };
-    format!(
-        "destroy table inet {GUARD_TABLE}\n\
-         add table inet {GUARD_TABLE}\n\
-         {}\
-         add chain inet {GUARD_TABLE} gofro_guard {{ type filter hook forward priority filter; policy accept; }}\n\
-         add rule inet {GUARD_TABLE} gofro_guard iifname \"{}\" oifname != \"{}\" {condition}drop\n",
-        render_exclusion_set(GUARD_TABLE, exclusions),
-        lan.device,
-        lan.device
-    )
+fn render_refresh(lan: &LanContext, live: bool, warp: bool) -> String {
+    let mut script = String::new();
+    for (name, ready) in [("policy_live", live), ("warp_live", live && warp)] {
+        writeln!(script, "flush set inet {TABLE} {name}").unwrap();
+        if ready {
+            writeln!(
+                script,
+                "add element inet {TABLE} {name} {{ \"{}\" }}",
+                lan.device
+            )
+            .unwrap();
+        }
+    }
+    script
 }
 
 fn render_exclusion_set(table: &str, exclusions: &[MacAddress]) -> String {
@@ -134,11 +128,11 @@ fn render_exclusion_set(table: &str, exclusions: &[MacAddress]) -> String {
     script
 }
 
-pub(crate) fn publish_exclusions(lan: &LanContext, exclusions: &[MacAddress]) -> Result<()> {
-    run_nft(&render_publish_exclusions(lan, exclusions))
+pub(crate) fn publish_exclusions(exclusions: &[MacAddress]) -> Result<()> {
+    run_nft(&render_publish_exclusions(exclusions))
 }
 
-fn render_publish_exclusions(lan: &LanContext, exclusions: &[MacAddress]) -> String {
+fn render_publish_exclusions(exclusions: &[MacAddress]) -> String {
     let mut script = format!("flush set inet {TABLE} device_exclusions\n");
     if !exclusions.is_empty() {
         let elements = exclusions
@@ -152,89 +146,17 @@ fn render_publish_exclusions(lan: &LanContext, exclusions: &[MacAddress]) -> Str
         )
         .unwrap();
     }
-    script.push_str(&render_guard_with_exclusions(lan, exclusions));
     script
 }
 
-fn render_startup(
-    lan: &LanContext,
-    exclusions: &[MacAddress],
-    table_exists: bool,
-    has_set: bool,
-) -> Result<String> {
-    if table_exists && has_set {
-        return Ok(render_publish_exclusions(lan, exclusions));
+pub(crate) fn synchronize_startup(lan: &LanContext) -> Result<()> {
+    // Remove the previous version's global drop table before loading any
+    // configuration. Old routing tables without leases cannot expire.
+    run_nft("destroy table inet gofro_guard\n")?;
+    if is_installed() && refresh(lan, false, false).is_err() {
+        run_nft(&format!("destroy table inet {TABLE}\n"))?;
     }
-    anyhow::ensure!(
-        !table_exists || exclusions.is_empty(),
-        "legacy routing table cannot honor saved device exclusions; full routing repair required"
-    );
-    Ok(render_guard_with_exclusions(lan, exclusions))
-}
-
-fn has_exclusion_return(entries: &[serde_json::Value], chain: &str) -> bool {
-    entries.iter().any(|entry| {
-        let rule = &entry["rule"];
-        rule["chain"] == chain
-            && rule["expr"].as_array().is_some_and(|expressions| {
-                expressions.iter().any(|expr| expr.get("return").is_some())
-                    && expressions.iter().any(|expr| {
-                        let condition = &expr["match"];
-                        condition["left"]["payload"]["protocol"] == "ether"
-                            && condition["left"]["payload"]["field"] == "saddr"
-                            && condition["right"] == "@device_exclusions"
-                            && matches!(condition["op"].as_str(), Some("==" | "in"))
-                    })
-            })
-    })
-}
-
-pub(crate) fn synchronize_startup(lan: &LanContext, exclusions: &[MacAddress]) -> Result<()> {
-    let result = (|| {
-        let output = Command::new("nft")
-            .args(["-j", "list", "tables"])
-            .output()?;
-        anyhow::ensure!(output.status.success(), "failed to inspect nft tables");
-        let tables: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        let exists = tables["nftables"]
-            .as_array()
-            .context("invalid nft tables")?
-            .iter()
-            .any(|entry| entry["table"]["family"] == "inet" && entry["table"]["name"] == TABLE);
-        if !exists {
-            return run_nft(&render_startup(lan, exclusions, false, false)?);
-        }
-        let output = Command::new("nft")
-            // Startup validates definitions/rules, never set elements. A full
-            // dump duplicates every GeoIP range and FakeDNS mapping as JSON.
-            .args(["-j", "--terse", "list", "table", "inet", TABLE])
-            .output()?;
-        anyhow::ensure!(output.status.success(), "failed to inspect routing table");
-        let table: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        let entries = table["nftables"].as_array().context("invalid nft table")?;
-        let has_set = entries.iter().any(|entry| {
-            entry["set"]["name"] == "device_exclusions" && entry["set"]["type"] == "ether_addr"
-        });
-        // Clean service stop removes DNS interception; absence is already native DNS.
-        let has_dns_rules = entries
-            .iter()
-            .any(|entry| entry["rule"]["chain"] == "gofro_dns");
-        anyhow::ensure!(
-            exclusions.is_empty()
-                || (has_exclusion_return(entries, "gofro_mark")
-                    && (!has_dns_rules || has_exclusion_return(entries, "gofro_dns"))),
-            "routing table lacks device bypass rules; full routing repair required"
-        );
-        run_nft(&render_startup(lan, exclusions, true, has_set)?)
-    })();
-    if result.is_err() {
-        install_guard(lan, &[])?;
-    }
-    result
-}
-
-pub(crate) fn clear_guard() -> Result<()> {
-    run_nft(&format!("destroy table inet {GUARD_TABLE}\n"))
+    Ok(())
 }
 
 pub(crate) fn install_mappings(mappings: &[FakeMapping]) -> Result<()> {
@@ -323,12 +245,18 @@ pub(crate) fn remove_mappings(mappings: &[FakeMapping]) -> Result<()> {
 }
 
 pub(crate) fn is_installed() -> bool {
-    table_exists()
-}
-
-fn table_exists() -> bool {
     Command::new("nft")
         .args(["--terse", "list", "table", "inet", TABLE])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+pub(crate) fn policy_live(lan: &LanContext) -> bool {
+    let element = format!("{{ \"{}\" }}", lan.device);
+    Command::new("nft")
+        .args(["get", "element", "inet", TABLE, "policy_live", &element])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -383,6 +311,13 @@ fn render_with_exclusions(
     let mut script = String::new();
     writeln!(script, "destroy table inet {TABLE}").unwrap();
     writeln!(script, "add table inet {TABLE}").unwrap();
+    for name in ["policy_live", "warp_live"] {
+        writeln!(
+            script,
+            "add set inet {TABLE} {name} {{ type ifname; flags timeout; timeout 6s; }}"
+        )
+        .unwrap();
+    }
     script.push_str(&render_exclusion_set(TABLE, exclusions));
     writeln!(
         script,
@@ -431,10 +366,13 @@ fn render_with_exclusions(
         )
         .unwrap();
     }
-    // DNS ownership is conntrack-only; all other foreign mark bits are preserved.
+    // Include native DNS tuples opened during fallback in the next cleanup.
     for protocol in ["udp", "tcp"] {
         writeln!(script, "add rule inet {TABLE} gofro_mark iifname \"{}\" ct direction original {protocol} dport 53 ct mark set ct mark | 0x40000000", lan.device).unwrap();
     }
+    // Keep old conntrack marks until the NAT cleanup can identify the stale
+    // tunnel bindings. Only the packet mark participates in route selection.
+    writeln!(script, "add rule inet {TABLE} gofro_mark iifname \"{}\" iifname != @policy_live meta mark set (meta mark & {KEEP_FOREIGN_MARKS}) | {DIRECT_MARK} return", lan.device).unwrap();
     writeln!(script, "add rule inet {TABLE} gofro_mark iifname \"{}\" ether saddr @device_exclusions meta mark set (meta mark & {KEEP_FOREIGN_MARKS}) | {DIRECT_MARK} ct mark set (ct mark & {KEEP_FOREIGN_MARKS}) | {DIRECT_MARK} return", lan.device).unwrap();
     writeln!(
         script,
@@ -521,6 +459,7 @@ fn render_with_exclusions(
         lan.device,
     )
     .unwrap();
+    writeln!(script, "add rule inet {TABLE} gofro_mark iifname \"{}\" iifname != @warp_live meta mark & {GOFRO_MARK_MASK} == {WARP_MARK} meta mark set (meta mark & {KEEP_FOREIGN_MARKS}) | {DIRECT_MARK} return", lan.device).unwrap();
     for mark in [DIRECT_MARK, VPN_MARK, WARP_MARK, BLOCK_MARK] {
         writeln!(
             script,
@@ -560,6 +499,11 @@ fn render_with_exclusions(
     writeln!(
         script,
         "add chain inet {TABLE} gofro_dns {{ type nat hook prerouting priority -101; policy accept; }}"
+    )
+    .unwrap();
+    writeln!(
+        script,
+        "add rule inet {TABLE} gofro_dns iifname != @policy_live return"
     )
     .unwrap();
     writeln!(
@@ -605,7 +549,7 @@ fn render_with_exclusions(
             .unwrap();
         }
     }
-    if egress.enabled || policy.uses_warp() {
+    if egress.enabled {
         writeln!(
             script,
             "add chain inet {TABLE} gofro_ipv6 {{ type filter hook forward priority filter; policy accept; }}"
@@ -613,18 +557,34 @@ fn render_with_exclusions(
         .unwrap();
         writeln!(
             script,
-            "add rule inet {TABLE} gofro_ipv6 iifname \"{}\" ether saddr != @device_exclusions meta nfproto ipv6 reject with icmpv6 type admin-prohibited",
+            "add rule inet {TABLE} gofro_ipv6 iifname \"{}\" iifname @policy_live ether saddr != @device_exclusions meta nfproto ipv6 reject with icmpv6 type admin-prohibited",
             lan.device,
         )
         .unwrap();
     }
-    // This SNAT runs before fw4 masquerading. Never reuse an established
-    // non-WARP NAT binding when a rule changes to WARP (or the reverse).
-    writeln!(script, "add chain inet {TABLE} gofro_warp_guard {{ type filter hook forward priority -150; policy accept; }}").unwrap();
-    writeln!(script, "add rule inet {TABLE} gofro_warp_guard iifname \"{}\" ct direction original ct reply ip daddr {} meta mark & {GOFRO_MARK_MASK} != {WARP_MARK} drop", lan.device, crate::managed::types::SOURCE_SUBNET).unwrap();
+    // NAT survives route changes. Mark only conflicting bindings so the
+    // cleanup process can retire them, including a reused Direct UDP tuple.
+    // A reply to an incoming port forward is never an original LAN packet.
+    writeln!(script, "add counter inet {TABLE} stale_nat").unwrap();
+    writeln!(script, "add chain inet {TABLE} gofro_nat_check {{ type filter hook forward priority -150; policy accept; }}").unwrap();
+    let confirmed = format!(
+        "add rule inet {TABLE} gofro_nat_check iifname \"{}\" ct direction original ct status confirmed ct status snat",
+        lan.device
+    );
+    let stale = format!(
+        "ct mark set (ct mark & {KEEP_FOREIGN_MARKS}) | 0x50000 counter name stale_nat drop"
+    );
+    // The kernel automatically retires masquerade bindings on an interface
+    // change. Only explicit WARP SNAT and same-interface changes need help.
+    writeln!(
+        script,
+        "{confirmed} oifname != \"gt0\" ct reply ip daddr {} {stale}",
+        crate::managed::types::SOURCE_SUBNET
+    )
+    .unwrap();
+    writeln!(script, "{confirmed} oifname \"gt0\" meta mark & {GOFRO_MARK_MASK} == {VPN_MARK} ct reply ip daddr {} {stale}", crate::managed::types::SOURCE_SUBNET).unwrap();
     if let Some(source) = egress.warp_source.filter(|_| egress.enabled) {
-        writeln!(script, "add rule inet {TABLE} gofro_warp_guard iifname \"{}\" meta mark & {GOFRO_MARK_MASK} == {WARP_MARK} oifname != \"gt0\" drop", lan.device).unwrap();
-        writeln!(script, "add rule inet {TABLE} gofro_warp_guard iifname \"{}\" meta mark & {GOFRO_MARK_MASK} == {WARP_MARK} ct status confirmed ct reply ip daddr != {source} drop", lan.device).unwrap();
+        writeln!(script, "{confirmed} oifname \"gt0\" meta mark & {GOFRO_MARK_MASK} == {WARP_MARK} ct reply ip daddr != {source} {stale}").unwrap();
         writeln!(script, "add chain inet {TABLE} gofro_warp_snat {{ type nat hook postrouting priority 99; policy accept; }}").unwrap();
         writeln!(script, "add rule inet {TABLE} gofro_warp_snat iifname \"{}\" oifname \"gt0\" meta mark & {GOFRO_MARK_MASK} == {WARP_MARK} snat ip to {source}", lan.device).unwrap();
         // FakeDNS originates on the router, so the LAN-ingress SNAT rule above
@@ -655,8 +615,7 @@ fn append_dns_egress_guard(script: &mut String, warp_source: Option<Ipv4Addr>) {
 
 pub(crate) fn effective_target(target: RouteTarget, vpn_enabled: bool) -> RouteTarget {
     match target {
-        RouteTarget::Vpn if !vpn_enabled => RouteTarget::Direct,
-        RouteTarget::Warp if !vpn_enabled => RouteTarget::Block,
+        RouteTarget::Vpn | RouteTarget::Warp if !vpn_enabled => RouteTarget::Direct,
         target => target,
     }
 }

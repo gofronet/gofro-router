@@ -239,10 +239,25 @@ pub(super) fn run_password_ssh(
 fn capture_diagnostics(mut stderr: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let mut output = Vec::new();
-        let _ = stderr.by_ref().take(8192).read_to_end(&mut output);
+        // SSH failures are near the start. Installer errors can follow many
+        // pages of package output. Bound memory and keep draining the pipe.
+        const HALF: usize = 4096;
+        let mut output = Vec::with_capacity(2 * HALF);
+        let mut buf = [0; HALF];
+        loop {
+            let n = match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let excess = (output.len() + n).saturating_sub(2 * HALF);
+            if excess > 0 {
+                output.drain(HALF..HALF + excess);
+            }
+            output.extend_from_slice(&buf[..n]);
+        }
         let _ = sender.send(output);
-        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
     });
     receiver
 }
@@ -296,11 +311,6 @@ fn bootstrap_result(status: ExitStatus, stderr: &str) -> Result<()> {
     if status.code() == Some(42) {
         bail!("На VPS уже настроен другой транспорт или адрес. Существующая установка сохранена.");
     }
-    if status.code() == Some(43) {
-        bail!(
-            "Не удалось запустить Gofro Core. Проверьте подписанный релиз, TUN и доступность TCP-порта 443 на VPS."
-        );
-    }
     // Classify diagnostics, but never expose raw SSH/installer output or credentials.
     if status.code() == Some(5) || stderr.contains("Permission denied (") {
         bail!(
@@ -312,33 +322,46 @@ fn bootstrap_result(status: ExitStatus, stderr: &str) -> Result<()> {
             "SSH-ключ VPS не совпал. Подключение отклонено; сохранённый ключ не изменён. Проверьте VPS через доверенную консоль."
         );
     }
-    if status.code() == Some(22) && stderr.contains("404") {
+    if stderr.contains("a Core release is required") {
+        bail!(
+            "Опубликованный серверный пакет несовместим с Gofro Core. Для установки нужен подписанный релиз 0.6.0 или новее."
+        );
+    }
+    if matches!(status.code(), Some(22 | 43))
+        && stderr.contains("curl: (22)")
+        && stderr.contains("404")
+    {
         bail!(
             "Серверный пакет Gofro недоступен (HTTP 404). Для установки или обновления нужен опубликованный совместимый подписанный релиз."
         );
     }
     let installer_reason = if stderr.contains("release signature is invalid") {
-        Some("Signed VPS release verification failed. Installation was refused.")
+        Some("Подпись серверного пакета недействительна. Установка остановлена.")
     } else if stderr.contains("release checksum does not match")
         || stderr.contains("release manifest is invalid")
         || stderr.contains("release bundle is invalid")
     {
-        Some("VPS release integrity verification failed. Installation was refused.")
+        Some("Не удалось проверить целостность серверного пакета. Установка остановлена.")
     } else if stderr.contains("update public key is missing") {
         Some(
-            "VPS signed-update verification key is missing. Repair it through a trusted console; unsigned installation is not allowed.",
+            "На VPS отсутствует ключ проверки обновлений. Восстановите его через доверенную консоль.",
         )
     } else if stderr.contains("Debian or Ubuntu is required")
         || stderr.contains("x86_64 is required")
     {
-        Some("VPS installation requires x86_64 Debian or Ubuntu.")
+        Some("На VPS требуется Debian или Ubuntu для x86-64.")
     } else if stderr.contains("another install or update is running") {
-        Some("Another VPS installation or update is running. Check its outcome before retrying.")
+        Some("На VPS уже идёт установка или обновление. Дождитесь завершения операции.")
     } else {
         None
     };
     if let Some(reason) = installer_reason {
         bail!("{reason} ({status})");
+    }
+    if status.code() == Some(43) {
+        bail!(
+            "Не удалось запустить Gofro Core. Проверьте подписанный релиз, TUN и доступность TCP-порта 443 на VPS."
+        );
     }
     if status.code() == Some(255) {
         bail!(
@@ -787,6 +810,27 @@ mod tests {
     }
 
     #[test]
+    fn installer_failure_after_verbose_package_output_is_reported_without_secrets() {
+        let log = format!(
+            "head{}\nerror: a Core release is required\nsecret",
+            "x".repeat(90_000)
+        );
+        let diagnostics = capture_diagnostics(std::io::Cursor::new(log.into_bytes()))
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(diagnostics.len(), 8192);
+        assert!(diagnostics.starts_with(b"head"));
+        let error = bootstrap_result(
+            ExitStatus::from_raw(43 << 8),
+            &String::from_utf8_lossy(&diagnostics),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("0.6.0"));
+        assert!(!error.contains("secret"));
+    }
+
+    #[test]
     fn validates_password_and_reports_bootstrap_failure_without_remote_output() {
         assert!(validate_password("ke2?#test-password").is_ok());
         for password in ["", "password\nextra", "password\r", "password\0"] {
@@ -800,6 +844,9 @@ mod tests {
                 "паролю",
             ),
             (255, "Host key verification failed. secret", "SSH-ключ"),
+            (43, "error: release signature is invalid secret", "Подпись"),
+            (43, "curl: (22) 404 secret", "HTTP 404"),
+            (43, "secret", "TCP-порта 443"),
             (
                 22,
                 "curl: (22) The requested URL returned error: 404 secret",

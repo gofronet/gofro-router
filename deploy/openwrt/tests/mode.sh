@@ -32,7 +32,7 @@ grep -Fxq 'rule add pref 80 fwmark 0x10000/0x30000 lookup 254' "$TMP/log"
 grep -Fxq -- '-4 -N -o route show table 100' "$TMP/log"
 grep -Fxq -- '-4 -N rule show' "$TMP/log"
 grep -Fxq 'rule add pref 81 fwmark 0x20000/0x30000 lookup 100' "$TMP/log"
-grep -Fxq 'route replace unreachable default table 100 metric 32767 proto 186' "$TMP/log"
+if grep -q 'unreachable' "$TMP/log"; then exit 1; fi
 if grep -q 'pref 90.*rule add' "$TMP/log"; then exit 1; fi
 : > "$TMP/log"
 PATH="$TMP:$PATH" sh "$ROOT/deploy/openwrt/root/usr/libexec/gofro/mode" bypass br-home 192.168.44.0/24
@@ -67,6 +67,8 @@ export ROUTES='default dev foreign proto 1869 scope 253 metric 10'; reject
 export ROUTES='192.168.44.0/24 dev br-home proto 186 scope 253
 7 default proto 186 metric 32767'
 mode vpn; mode check
+grep -Fxq 'route del unreachable default table 100 metric 32767 proto 186' "$TMP/log"
+if grep -Eq '^route (replace|add) unreachable' "$TMP/log"; then exit 1; fi
 export ROUTES='10.203.1.0/24 dev br-home proto 3 scope 253
 default dev gt0 proto 3 scope 253 metric 10
 7 default proto 3 metric 32767'
@@ -95,4 +97,4 @@ mode check
 for subnet in 192.168.44.1/24 192.168.999.0/24 192.168.44.0/33 192.168.44.0 ''; do
 	if PATH="$TMP:$PATH" sh "$ROOT/deploy/openwrt/root/usr/libexec/gofro/mode" vpn br-home "$subnet" 2>/dev/null; then exit 1; fi
 done
-echo 'PASS production guard, same-device renumbering, device-change refusal and SIGKILL lock release'
+echo 'PASS Direct fallback, ownership checks and SIGKILL lock release'

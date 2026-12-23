@@ -1,13 +1,8 @@
 #!/bin/sh
 set -eu
 
-# Caller holds controller apply.lock. This helper never discovers clients.
+# Idempotent, including concurrent cleanup after a process crash.
 die() { echo "gofro dns-flows: $*" >&2; exit 1; }
-[ "$#" = 3 ] && [ "$1" = cleanup ] || exit 2
-device=$2; port=$3
-case "$device" in ''|*[!A-Za-z0-9_.-]*|????????????????*) exit 2 ;; esac
-case "$port" in ''|0*|*[!0-9]*|??????*) exit 2 ;; esac
-[ "$port" -le 65535 ] || exit 2
 export LC_ALL=C
 
 delete_flows() {
@@ -21,6 +16,28 @@ delete_flows() {
 		END {if (NR != 1) exit 1}'; then return 0; fi
 	die "conntrack deletion failed ($status): $error"
 }
+
+if [ "$#" = 2 ] && [ "$1" = retire ]; then
+	# Match only source NAT carrying the reserved VPN/WARP marks. New
+	# packets must acquire the provider's source instead of retaining a
+	# tunnel alias on the WAN.
+	case "$2" in
+		vpn) mark=0x20000/0x30000 ;;
+		warp) mark=0x60000/0x70000 ;;
+		stale) mark=0x50000/0x70000 ;;
+		*) exit 2 ;;
+	esac
+	delete_flows -f ipv4 --mark "$mark" --src-nat
+	# A packet may already have hit gofro_nat_check and lost its tunnel
+	# mark. On shutdown the separate cleanup instance can be gone by now.
+	if [ "$2" = vpn ]; then delete_flows -f ipv4 --mark 0x50000/0x70000 --src-nat; fi
+	exit 0
+fi
+[ "$#" = 3 ] && [ "$1" = cleanup ] || exit 2
+device=$2; port=$3
+case "$device" in ''|*[!A-Za-z0-9_.-]*|????????????????*) exit 2 ;; esac
+case "$port" in ''|0*|*[!0-9]*|??????*) exit 2 ;; esac
+[ "$port" -le 65535 ] || exit 2
 
 for family in ipv4 ipv6; do
 	for proto in udp tcp; do

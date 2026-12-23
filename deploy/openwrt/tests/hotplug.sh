@@ -75,7 +75,7 @@ for action in vpn bypass tunnel-up; do
 	: > "$TMP/log"; rm -f "$TMP/log.ready"
 	PATH="$TMP:$PATH" sh "$GOFRO_MODE_COMMAND" "$action" br-home 192.168.44.0/24
 	[ "$(head -n 3 "$TMP/log")" = "$(printf 'lock\nretry\nlock')" ]
-	grep -Fxq 'route replace unreachable default table 100 metric 32767 proto 186' "$TMP/log"
+	if grep -q 'unreachable default' "$TMP/log"; then exit 1; fi
 done
 grep -Fxq 'route replace default dev gt0 table 100 metric 10 proto 186' "$TMP/log"
 : > "$TMP/log"; rm -f "$TMP/log.ready"

@@ -206,7 +206,7 @@
   </div>
   {#if !status.vpn_enabled}<p class="hint">VPN отключён. Правила блокировки могут оставаться активными.</p>{/if}
   {#if usesWarp && mode === "rules"}
-    <p class="hint">Без доступа к WARP трафик по правилам «VPN → WARP» блокируется.</p>
+    <p class="hint">Если WARP недоступен, трафик по правилам «VPN → WARP» идёт напрямую через провайдера.</p>
   {/if}
 </section>
 
@@ -284,7 +284,7 @@
           <input type="number" min="1" required max={draft.length + (existing ? 0 : 1)} value={activeEditor.index + 1} onchange={event => activeEditor.index = Number(event.currentTarget.value) - 1} />
         </label>
       </div>
-      {#if activeEditor.rule.target === "warp"}<p class="notice warning">Если на VPS недоступен WARP, трафик по этому правилу блокируется.</p>{/if}
+      {#if activeEditor.rule.target === "warp"}<p class="notice warning">Если VPN или WARP недоступен, трафик по этому правилу идёт напрямую через провайдера.</p>{/if}
       {#if changed}<p class="error" role="alert">Список правил изменился. Закройте окно и откройте правило заново.</p>
       {:else if app.actionError || app.pollError}<p class="error" role="alert">{app.actionError || app.pollError}</p>{/if}
       <div class="form-actions">

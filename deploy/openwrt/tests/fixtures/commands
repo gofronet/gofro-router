@@ -13,7 +13,6 @@ if [ "${KILL_MATCH:-}" = "$name:$*" ]; then
 fi
 if [ "${FAIL_MATCH:-}" = "$name:$*" ] && { [ "${FAIL_ALWAYS:-0}" = 1 ] || [ ! -e "$FS/failed" ]; }; then
 	: > "$FS/failed"
-	if [ -e "$FS/replacement-guard" ]; then cp "$FS/replacement-guard" "$FS/etc/gofro/guard-device"; fi
 	exit 1
 fi
 case "$name" in
@@ -90,7 +89,7 @@ apk)
 	case " $* " in *' coreutils-stat '*) [ "$1" = add ]; : > "$FS/stat-installed" ;; esac
 	;;
 sync|sleep|logger) : ;;
-chown) case "$*" in "0:0 $FS/etc/gofro"|"0:0 $FS/etc/gofro/guard-device."*) : ;; *) exit 2 ;; esac ;;
+chown) [ "$*" = "0:0 $FS/etc/gofro" ] ;;
 stat)
 	[ -e "$FS/stat-installed" ] || { : > "$FS/early-stat"; echo 'stat: not installed' >&2; exit 127; }
 	case "$2" in
@@ -113,38 +112,13 @@ stat)
 	;;
 flock)
 	# macOS has flock(2), but no flock CLI; retain the actual descriptor-lock semantics.
-	case "$*" in '8') exec perl -MFcntl=LOCK_EX -e 'open(my $lock, ">&=", 8) or die $!; flock($lock, LOCK_EX) or exit 1;' ;; esac
+	case "$*" in '8'|'9') exec perl -MFcntl=LOCK_EX -e 'open(my $lock, ">&=", shift) or die $!; flock($lock, LOCK_EX) or exit 1;' "$1" ;; esac
 	[ "$*" = '-n 9' ]
 	exec perl -MFcntl=LOCK_EX,LOCK_NB -e 'open(my $lock, ">&=", 9) or die $!; flock($lock, LOCK_EX | LOCK_NB) or exit 1;'
 	;;
 nft)
 	case "$*" in
 	'list tables') [ ! -e "$FS/runtime-guard" ] || printf 'table inet gofro_guard\n' ;;
-	'-s list chain inet gofro_guard gofro_guard')
-		[ -e "$FS/runtime-guard" ] || exit 1
-		device=$(cat "$FS/guard-device")
-		[ ! -e "$FS/new-only-guard" ] || device=br-home
-		output_device=$device
-		[ ! -e "$FS/guard-output-device" ] || output_device=$(cat "$FS/guard-output-device")
-		printf 'table inet gofro_guard {\n chain gofro_guard {\n type filter hook forward priority filter; policy accept;\n iifname "%s" oifname != "%s" drop\n }\n}\n' "$device" "$output_device"
-		;;
-	'-c -f -'|'-f -')
-		script=$(cat)
-		device=$(printf '%s\n' "$script" | sed -n 's/^add rule inet gofro_guard gofro_guard iifname "\([^"]*\)".*/\1/p')
-		[ -n "$device" ] || exit 2
-		expected="add table inet gofro_guard
-flush table inet gofro_guard
-add set inet gofro_guard device_exclusions { type ether_addr; }
-flush set inet gofro_guard device_exclusions
-add chain inet gofro_guard gofro_guard { type filter hook forward priority filter; policy accept; }
-add rule inet gofro_guard gofro_guard iifname \"$device\" oifname != \"$device\" drop"
-		[ "$script" = "$expected" ] || exit 2
-		if [ "$*" = '-f -' ]; then
-			printf '%s\n' "$device" > "$FS/guard-device"
-			printf 'failed-runtime-reconcile\n' > "$FS/runtime-guard"
-			cp "$FS/runtime-guard" "$FS/expected-guard"
-		fi
-		;;
 	'delete table inet gofro_guard'|'destroy table inet gofro_guard') rm -f "$FS/runtime-guard" ;;
 	*) exit 2 ;;
 	esac
@@ -253,7 +227,7 @@ uclient-fetch)
 		;;
 	esac
 	current=$(basename "$(readlink "$FS/usr/lib/gofro/current")")
-	if [ "$current" = 0.6.1 ]; then [ -L "$FS/etc/rc.d/S18gofro-guard" ] || exit 1; fi
+	[ ! -L "$FS/etc/rc.d/S18gofro-guard" ] || exit 1
 	[ "${BAD_HEALTH:-}" != "$current" ]
 	[ "${DEGRADED:-false}" = false ] # The real health endpoint returns HTTP 503 otherwise.
 	;;
@@ -262,9 +236,13 @@ gofro-agent|gofro-core)
 		case "$0" in */releases/0.6.0/*) printf '%s 0.6.0\n' "$name" ;; *) printf '%s 0.6.1\n' "$name" ;; esac
 		exit
 	fi
+	if [ "${1:-}" = --check-config ]; then
+		[ "$3" = "$FS/etc/gofro/controller.json" ] && [ -s "$3" ] && [ ! -e "$FS/reject-controller" ] || exit 1
+		exit 0
+	fi
 	case " $* " in *' --init-security '*)
 		[ "$*" = '--https-listen 192.168.8.1:8443 --init-security' ]
-		if [ ! -s "$FS/etc/gofro/guard-device" ] || [ ! -e "$FS/runtime-guard" ] || [ ! -L "$FS/etc/rc.d/S18gofro-guard" ]; then
+		if [ ! -s "$FS/etc/gofro/lan-device" ] || [ -e "$FS/runtime-guard" ] || [ -L "$FS/etc/rc.d/S18gofro-guard" ]; then
 			: > "$FS/early-tls"
 			exit 1
 		fi
@@ -282,10 +260,10 @@ gofro-agent|gofro-core)
 		gofro-core:stop:*) rm -f "$FS/core-running" ;;
 		gofro-agent:stop:0.6.0|gofro-agent:stop:0.6.1)
 			rm -f "$FS/agent-running"
-			"$FS/usr/libexec/gofro/guard" stop
+			"$FS/usr/libexec/gofro/direct" stop
 			;;
 		gofro-agent:start:0.6.0|gofro-agent:restart:0.6.0|gofro-agent:start:0.6.1|gofro-agent:restart:0.6.1)
-			"$FS/usr/libexec/gofro/guard" prepare >/dev/null
+			"$FS/usr/libexec/gofro/direct" prepare >/dev/null
 			current_device=br-old
 			[ ! -e "$FS/changed-device" ] || current_device=br-home
 			"$FS/usr/libexec/gofro/mode" check "$current_device" 192.168.8.0/24
@@ -304,21 +282,15 @@ gofro-agent|gofro-core)
 			fi
 			if [ -e "$FS/real-mode" ]; then
 				# Execute the actual pre-init helper and mode, not replacements for their validation.
-				if ! "$FS/usr/libexec/gofro/mode" vpn "$current_device" 192.168.8.0/24; then
-					cp "$FS/runtime-guard" "$FS/expected-guard"
-					exit 1
-				fi
-				rm -f "$FS/runtime-guard" "$FS/expected-guard"
+				"$FS/usr/libexec/gofro/mode" vpn "$current_device" 192.168.8.0/24
 				printf 'agent:full-reconcile-complete\n' >> "$FS/commands"
-			elif [ "${BAD_HEALTH:-}" != "$current" ] && [ "${DEGRADED:-false}" = false ]; then
-				rm -f "$FS/runtime-guard" "$FS/expected-guard"
 			fi
 			;;
 		esac
 		;;
 	esac
 	;;
-dns-flows) [ "$*" = 'cleanup br-old 5353' ] || [ "$*" = 'cleanup br-home 5353' ] ;;
+dns-flows) case "$*" in 'cleanup br-old 5353'|'cleanup br-home 5353'|'cleanup gofro-absent 5353'|'retire vpn') ;; *) exit 2 ;; esac ;;
 gofro-*|firewall|dnsmasq) : ;;
 *) printf 'unexpected command: %s\n' "$name" >&2; exit 2 ;;
 esac

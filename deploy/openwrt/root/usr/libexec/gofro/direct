@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+# Only touch Gofro's tables; leave fw4, the provider route and DHCP alone.
+[ "$(id -u)" = 0 ] || exit 2
+helpers=${GOFRO_HELPERS:-/usr/libexec/gofro}
+state=${GOFRO_STATE_DIR:-/etc/gofro}
+umask 077
+case "$#:${1:-}" in
+	2:watch)
+		# Old redirects survive in conntrack when the agent hangs. This
+		# independent procd instance only removes stale bindings. New DNS
+		# queries and forwarding already use Direct on lease expiry.
+		case "$2" in ''|*[!A-Za-z0-9_.-]*|????????????????*) exit 2 ;; esac
+		clean=0
+		pending=0
+		while :; do
+			# A reused tuple may still carry an old source address after a
+			# switch. Avoid scanning conntrack on every healthy iteration.
+			counter="$(nft reset counter inet gofro_routing stale_nat 2>/dev/null || true)"
+			case "$counter" in *'packets 0 bytes '*|'') ;; *) pending=1 ;; esac
+			if [ "$pending" = 1 ] && "$helpers/dns-flows" retire stale; then pending=0; fi
+			if nft get element inet gofro_routing policy_live "{ \"$2\" }" >/dev/null 2>&1; then
+				clean=0
+			elif [ "$clean" = 0 ]; then
+				if "$helpers/dns-flows" cleanup "$2" 5353 && "$helpers/dns-flows" retire vpn; then clean=1; fi
+			fi
+			sleep 2
+		done ;;
+	1:prepare|1:stop) ;;
+	*) exit 2 ;;
+esac
+# Service lifecycle lock (fd 8) precedes this mode lock (fd 9).
+exec 9>"${GOFRO_MODE_LOCK:-/var/lock/gofro-mode.lock}"
+flock 9
+tables="$(nft list tables)"
+if printf '%s\n' "$tables" | grep -qx 'table inet gofro_guard'; then
+	nft delete table inet gofro_guard
+fi
+if printf '%s\n' "$tables" | grep -qx 'table inet gofro_routing'; then
+	# Keep DNAT for cached FakeDNS leases. Pre-lease tables need removal.
+	if ! printf 'flush set inet gofro_routing policy_live\nflush set inet gofro_routing warp_live\n' | nft -f -; then
+		nft delete table inet gofro_routing
+	fi
+fi
+if [ "$1" = prepare ]; then
+	snapshot="$("$helpers/network")"
+	device="$(printf '%s' "$snapshot" | jsonfilter -e '@.device')"
+elif [ -f "$state/lan-device" ] && [ ! -L "$state/lan-device" ]; then
+	device="$(cat "$state/lan-device")"
+else
+	# Early boot, before LAN creation. Marked DNS clean-up still works.
+	device=gofro-absent
+fi
+case "$device" in ''|*[!A-Za-z0-9_.-]*|????????????????*) exit 1 ;; esac
+if [ "$1" = prepare ]; then
+	[ ! -L "$state" ] && [ "$(stat -c '%u:%a' "$state")" = 0:700 ] || exit 1
+	[ ! -L "$state/lan-device" ] || exit 1
+	if [ ! -f "$state/lan-device" ] || [ "$(cat "$state/lan-device")" != "$device" ]; then
+		tmp="$(mktemp "$state/lan-device.XXXXXX")"
+		trap 'rm -f "$tmp"' EXIT
+		printf '%s\n' "$device" > "$tmp"
+		mv -f "$tmp" "$state/lan-device"
+	fi
+fi
+"$helpers/dns-flows" cleanup "$device" 5353
+"$helpers/dns-flows" retire vpn
+if [ "$1" = prepare ]; then printf '%s\n' "$snapshot"; fi

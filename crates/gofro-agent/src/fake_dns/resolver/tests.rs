@@ -39,7 +39,7 @@ fn dns_policy(target: RouteTarget, fallback: RouteTarget, mode: RoutingMode) -> 
 }
 
 #[test]
-fn dns_egress_uses_separate_direct_vpn_and_warp_paths_without_direct_fallback() {
+fn dns_egress_uses_separate_paths_with_direct_when_disabled() {
     let local = "100.64.0.1:53".parse().unwrap();
     let public = "1.1.1.1:53".parse().unwrap();
     for target in [
@@ -156,7 +156,7 @@ fn local_hostnames_and_private_reverse_zones_never_leave_the_local_resolver() {
 }
 
 #[test]
-fn block_and_disabled_warp_dns_are_refused_without_contacting_an_upstream() {
+fn explicit_block_is_refused_when_policy_is_active() {
     let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
     upstream.set_nonblocking(true).unwrap();
     let dns = FakeDns {
@@ -166,10 +166,13 @@ fn block_and_disabled_warp_dns_are_refused_without_contacting_an_upstream() {
         updates: RwLock::new(()),
         active: AtomicBool::new(false),
         vpn_enabled: AtomicBool::new(false),
+        vpn_live: AtomicBool::new(false),
+        warp_live: AtomicBool::new(false),
     };
-    for (target, enabled) in [(RouteTarget::Block, true), (RouteTarget::Warp, false)] {
-        let policy = dns_policy(target, RouteTarget::Vpn, RoutingMode::Rules);
+    for enabled in [false, true] {
+        let policy = dns_policy(RouteTarget::Block, RouteTarget::Vpn, RoutingMode::Rules);
         dns.set_vpn_enabled(enabled);
+        dns.set_paths(enabled, false);
         for kind in [
             RecordType::A,
             RecordType::AAAA,
@@ -286,6 +289,8 @@ fn ambiguous_question_sets_cannot_disclose_protected_names_through_a_direct_firs
         updates: RwLock::new(()),
         active: AtomicBool::new(false),
         vpn_enabled: AtomicBool::new(true),
+        vpn_live: AtomicBool::new(true),
+        warp_live: AtomicBool::new(true),
     };
     let policy = dns_policy(RouteTarget::Warp, RouteTarget::Direct, RoutingMode::Rules);
     for names in [vec![], vec!["direct.example.", "routed.example."]] {
@@ -423,6 +428,8 @@ fn panel_hostname_never_needs_an_upstream() {
         updates: RwLock::new(()),
         active: AtomicBool::new(false),
         vpn_enabled: AtomicBool::new(false),
+        vpn_live: AtomicBool::new(false),
+        warp_live: AtomicBool::new(false),
     };
     for mode in [RoutingMode::Rules, RoutingMode::All] {
         let policy = RoutingPolicy::compile(
@@ -593,6 +600,8 @@ fn vpn_off_still_rewrites_block_and_warp_domains_and_invalidates_dnssec() {
             updates: RwLock::new(()),
             active: AtomicBool::new(false),
             vpn_enabled: AtomicBool::new(false),
+            vpn_live: AtomicBool::new(false),
+            warp_live: AtomicBool::new(false),
         };
         let name = Name::from_ascii("example.com.").unwrap();
         let mut message = Message::new();
@@ -617,14 +626,19 @@ fn vpn_off_still_rewrites_block_and_warp_domains_and_invalidates_dnssec() {
             ));
         dns.rewrite_response(&mut message, "example.com", &policy, &test_lan())
             .unwrap();
-        assert_eq!(message.answers().len(), 2);
+        let count = if target == RouteTarget::Block { 2 } else { 3 };
+        assert_eq!(message.answers().len(), count);
         assert_eq!(message.answers()[0].data(), &RData::A(A(mapping.fake)));
         assert_eq!(message.answers()[0].ttl(), 30);
-        assert_eq!(message.answers()[1].ttl(), 7);
+        assert_eq!(message.answers()[count - 1].ttl(), 7);
         assert!(!message.authentic_data());
         assert_eq!(
             dataplane::effective_target(mapping.target, false),
-            RouteTarget::Block
+            if target == RouteTarget::Block {
+                RouteTarget::Block
+            } else {
+                RouteTarget::Direct
+            }
         );
     }
 }
@@ -729,6 +743,8 @@ fn vpn_off_dns_leases_recover_policy_intent_on_full_reclassification() {
         updates: RwLock::new(()),
         active: AtomicBool::new(false),
         vpn_enabled: AtomicBool::new(false),
+        vpn_live: AtomicBool::new(false),
+        warp_live: AtomicBool::new(false),
     };
     assert_eq!(added[0].target, RouteTarget::Vpn);
     dns.commit_targets(&policy).unwrap();

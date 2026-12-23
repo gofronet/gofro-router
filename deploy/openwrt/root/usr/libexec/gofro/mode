@@ -75,14 +75,21 @@ ensure_rule() {
 }
 ensure_rule 80 fwmark "$DIRECT_MARK/$MARK_MASK" lookup 254
 ensure_rule 81 fwmark "$VPN_MARK/$MARK_MASK" lookup 100
-# This permanent fail-closed default protects packets carrying stale VPN marks.
-ip route replace unreachable default table 100 metric 32767 proto 186
+# Without a tunnel route the kernel continues to the main table. Remove only
+# the old Gofro-owned rejection, never routes installed by another service.
+if printf '%s\n' "$routes" | grep -Eq '^(unreachable|7) default proto 186 metric 32767$'; then
+	ip route del unreachable default table 100 metric 32767 proto 186
+fi
 case "$action" in
 	vpn) ip route replace "$lan_subnet" dev "$lan_device" table 100 proto 186 ;;
 	bypass)
 		ip route del "$lan_subnet" dev "$lan_device" table 100 proto 186 2>/dev/null || true
 		ip route del default dev gt0 table 100 metric 10 proto 186 2>/dev/null || true
 		;;
-	tunnel-up) ip route replace default dev gt0 table 100 metric 10 proto 186 ;;
+	tunnel-up)
+		if [ -f /tmp/gofro-core/client.json ] && [ -e /sys/class/net/gt0/tun_flags ]; then
+			ip link set dev gt0 up
+		fi
+		ip route replace default dev gt0 table 100 metric 10 proto 186 ;;
 	tunnel-down) ip route del default dev gt0 table 100 metric 10 proto 186 2>/dev/null || true ;;
 esac

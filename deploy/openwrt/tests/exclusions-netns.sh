@@ -67,40 +67,38 @@ with tempfile.TemporaryDirectory(dir="/root") as tmp:
     state = root / "state"
     state.mkdir(mode=0o700)
     config = state / "controller.json"
-    identity = state / "guard-device"
+    identity = state / "lan-device"
     identity.write_text("lan0\n")
     identity.chmod(0o600)
-    env = dict(os.environ, GOFRO_GUARD_DIR=str(state), GOFRO_HELPERS=str(helpers), GOFRO_MODE_LOCK=str(root / "mode.lock"))
+    env = dict(os.environ, GOFRO_STATE_DIR=str(state), GOFRO_HELPERS=str(helpers), GOFRO_MODE_LOCK=str(root / "mode.lock"))
 
     def commit(value):
         config.write_text(json.dumps(value))
         config.chmod(0o600)
 
-    def guard(action="boot", ok=True, **extra):
-        return run("sh", str(helpers / "guard"), action, env=env | extra, ok=ok)
+    def direct(action="stop", ok=True, **extra):
+        return run("sh", str(helpers / "direct"), action, env=env | extra, ok=ok)
 
-    def sets(expected):
-        for name in ("gofro_guard", "gofro_routing"):
-            listing = json.loads(run("nft", "-j", "list", "set", "inet", name, "device_exclusions").stdout)
-            s = next(x["set"] for x in listing["nftables"] if "set" in x)
-            assert s["type"] == "ether_addr" and set(s.get("elem", [])) == set(expected), s
+    def check_direct():
+        assert "gofro_guard" not in run("nft", "list", "tables").stdout
         assert "198.18.1.1 : 203.0.113.7" in table("gofro_routing")
+        for name in ("policy_live", "warp_live"):
+            listing = run("nft", "list", "set", "inet", "gofro_routing", name).stdout
+            assert "elements" not in listing, listing
 
-    nft('''add table inet gofro_routing
+    nft("""add table inet gofro_guard
+add chain inet gofro_guard old { type filter hook forward priority 0; policy drop; }
+add table inet gofro_routing
+add set inet gofro_routing policy_live { type ifname; flags timeout; timeout 6s; }
+add set inet gofro_routing warp_live { type ifname; flags timeout; timeout 6s; }
+add element inet gofro_routing policy_live { "lan0" }
+add element inet gofro_routing warp_live { "lan0" }
 add set inet gofro_routing device_exclusions { type ether_addr; }
 add element inet gofro_routing device_exclusions { 02:00:00:00:00:99 }
-add map inet gofro_routing fake_map { type ipv4_addr : ipv4_addr; }
-add element inet gofro_routing fake_map { 198.18.1.1 : 203.0.113.7 }
-''')
-    guard()
-    sets([])
-    old_chain = run("nft", "-s", "-y", "list", "chain", "inet", "gofro_guard", "gofro_guard").stdout
-    assert 'iifname "lan0" oifname != "lan0" drop' in old_chain and "ether" not in old_chain
+add map inet gofro_routing fake_to_real { type ipv4_addr : ipv4_addr; }
+add element inet gofro_routing fake_to_real { 198.18.1.1 : 203.0.113.7 }
+""")
     macs = ["02:00:00:00:00:01", "aa:bb:cc:dd:ee:02"]
-    commit({"device_exclusions": macs})
-    guard()
-    sets(macs)
-    assert 'ether saddr != @device_exclusions drop' in table("gofro_guard")
     server = subprocess.Popen(["ip", "netns", "exec", wan, "python3", "-u", "-c", '''
 import selectors,socket
 sel=selectors.DefaultSelector()
@@ -126,15 +124,12 @@ assert received==(allowed=="yes"),(address,port,allowed,received)
 '''
         for excluded in (True, False, True):
             commit({"device_exclusions": macs if excluded else []})
-            guard()
+            direct()
+            check_direct()
             for address in ("192.0.2.2", "2001:db8:2::2"):
                 for port in (53, 23456):
-                    run("ip", "netns", "exec", client, "python3", "-c", probe, address, str(port), "yes" if excluded else "no")
-        # Same addresses, different MAC: enforcement does not consult IP/ARP inventory.
-        run("ip", "-n", client, "link", "set", "client0", "address", "02:00:00:00:00:09")
-        run("ip", "netns", "exec", client, "python3", "-c", probe, "192.0.2.2", "53", "no")
-        run("ip", "-n", client, "link", "set", "client0", "address", "02:00:00:00:00:01")
-        print("PASS actual dual-stack forwarding/native port53: excluded allowed, removal blocked, same-IP different-MAC blocked", flush=True)
+                    run("ip", "netns", "exec", client, "python3", "-c", probe, address, str(port), "yes")
+        print("PASS native dual-stack forwarding and port 53 during failure, independent of MAC exclusions", flush=True)
     finally:
         server.terminate()
         server.wait(timeout=5)
@@ -166,95 +161,34 @@ for family,address in ((socket.AF_INET,"192.168.7.1"),(socket.AF_INET6,"fd12::1"
         dns.wait(timeout=5)
     # A crash candidate never overrides the one committed configuration.
     (state / "controller.json.new").write_text('{"device_exclusions": ["02:00:00:00:00:99"]}')
-    guard()
-    sets(macs)
+    direct()
+    check_direct()
     failed_helpers = root / "failed-helpers"
     failed_helpers.mkdir()
     (failed_helpers / "network").write_text("#!/bin/sh\nexit 1\n")
     (failed_helpers / "network").chmod(0o755)
     (failed_helpers / "dns-flows").symlink_to(helpers / "dns-flows")
-    guard("prepare", ok=False, GOFRO_HELPERS=str(failed_helpers))
-    sets(macs)  # Enforcement sync preceded the deliberately fallible discovery.
-    for value in ({}, {"routing": {"device_exclusions": macs}}, {"device_exclusions": []}):
-        commit(value)
-        guard()
-        sets([])
-        assert run("nft", "-s", "-y", "list", "chain", "inet", "gofro_guard", "gofro_guard").stdout == old_chain
-    maximum = [f"02:00:00:00:{i // 256:02x}:{i % 256:02x}" for i in range(256)]
-    commit({"device_exclusions": maximum})
-    guard()
-    sets(maximum)
-    bad = [None, False, 2, "02:00:00:00:00:01", {}, [None], [2], [{}], [[]],
-           ["00:00:00:00:00:00"], ["01:00:00:00:00:01"], ["ff:ff:ff:ff:ff:ff"],
-           ["AA:BB:CC:DD:EE:02"], ["2:00:00:00:00:01"], ["02-00-00-00-00-01"],
-           ["02:00:00:00:00:01\n"], ["02:00:00:00:00:01\u0000"],
-           ["02:00:00:00:00:01; flush ruleset"], maximum + ["02:00:00:01:00:00"]]
-    for value in bad:
-        commit({"device_exclusions": value})
-        guard(ok=False)
-        sets([])
-        assert "ether saddr" not in table("gofro_guard")
-    for text in ('[]', '{} {}', '{"device_exclusions": [],}', '{"device_exclusions": []} junk', '{',
-                 '{"device_exclusions":null,"device_exclusions":["02:00:00:00:00:01"]}'):
+    direct("prepare", ok=False, GOFRO_HELPERS=str(failed_helpers))
+    check_direct()
+    assert "02:00:00:00:00:99" in table("gofro_routing")
+    # Recovery never parses or publishes config. Only the agent should do so.
+    for text in ("{", "[]", '{"device_exclusions":[null]}', '{"servers":[{"core":{"mode":"client"}}]}'):
         config.write_text(text)
-        guard(ok=False)
-        sets([])
-    commit({"device_exclusions": macs})
-    for mode in (0o644, 0o666):
-        config.chmod(mode)
-        guard(ok=False)
-        sets([])
-    config.chmod(0o600)
+        direct()
+        check_direct()
     config.rename(state / "saved")
     config.symlink_to(state / "saved")
-    guard(ok=False)
-    sets([])
-    config.unlink()
-    (state / "saved").rename(config)
-    os.link(config, state / "hardlink")
-    guard(ok=False)
-    (state / "hardlink").unlink()
-    os.chown(config, 1234, 1234)
-    guard(ok=False)
-    sets([])
-    os.chown(config, 0, 0)
-    guard()
-    sets(macs)
-    guard(ok=False, GOFRO_APPLY_LOCK_FD="8")
-    # An unrelated open FD8 is never accepted as the lifecycle fence.
-    run("sh", "-c", 'exec 8>"$1"; GOFRO_APPLY_LOCK_FD=8 sh "$2" boot', "sh", str(root / "wrong.lock"), str(helpers / "guard"), env=env, ok=False)
-    # Lock contention fences the CONFIG READ, not just nft publication.
-    with (state / "apply.lock").open("a") as lock:
+    direct()
+    check_direct()
+    assert "02:00:00:00:00:99" in table("gofro_routing")
+    with (root / "mode.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        proc = subprocess.Popen(["sh", str(helpers / "guard"), "boot"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(0.15)
+        proc = subprocess.Popen(["sh", str(helpers / "direct"), "stop"], env=env)
+        time.sleep(.15)
         assert proc.poll() is None
-        commit({"device_exclusions": []})
         fcntl.flock(lock, fcntl.LOCK_UN)
-        out, err = proc.communicate(timeout=15)
-        assert proc.returncode == 0, (out, err)
-    sets([])
-    run("sh", "-c", 'exec 8>>"$1/apply.lock"; flock 8; GOFRO_APPLY_LOCK_FD=8 sh "$2" boot', "sh", str(state), str(helpers / "guard"), env=env)
-    root.chmod(0o777)
-    guard(ok=False)
-    root.chmod(0o700)
-    print("PASS strict config, 256/private MACs, crash candidate, trusted files, both atomic sets, fake-map retention, and inherited/standalone locks", flush=True)
-
-    # Stop owns exactly two historical chain shapes, plus its empty chain.
-    base = 'add chain inet gofro_routing gofro_dns { type nat hook prerouting priority -101; policy accept; }\n'
-    rules = ''.join(f'add rule inet gofro_routing gofro_dns iifname "lan0" {p} dport 53 redirect to :5353\n' for p in ("udp", "tcp"))
-    bypass = 'add rule inet gofro_routing gofro_dns iifname "lan0" ether saddr @device_exclusions return\n'
-    for owned in (rules, bypass + rules, ""):
-        nft(base + owned)
-        guard("stop")
-        assert "chain gofro_dns" not in table("gofro_routing")
-    for foreign in (rules + bypass, bypass, rules.replace(":5353", ":9999"), rules.replace('"lan0"', '"wan0"'), rules + "add rule inet gofro_routing gofro_dns counter\n"):
-        nft(base + foreign)
-        before = table("gofro_routing")
-        guard("stop", ok=False)
-        assert table("gofro_routing") == before
-        nft("flush chain inet gofro_routing gofro_dns\ndelete chain inet gofro_routing gofro_dns\n")
-    print("PASS exact old/new/empty DNS chain ownership and foreign-chain rejection", flush=True)
+        assert proc.wait(timeout=10) == 0
+    print("PASS failed discovery, bad JSON, symlink, mode lock, cached mappings and exclusion retention", flush=True)
 
     # Native conntrack netlink, including legacy redirects to LL/ULA/GUA.
     serial = 30000
@@ -300,8 +234,8 @@ for family,address in ((socket.AF_INET,"192.168.7.1"),(socket.AF_INET6,"fd12::1"
     for diagnostic, status in (("netlink permission denied", 1), ("", 1), ("conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.", 2)):
         stub.write_text(f"#!/bin/sh\nprintf '%s\\n' '{diagnostic}' >&2\nexit {status}\n")
         stub.chmod(0o755)
-        failed = guard(ok=False, PATH=f"{stubdir}:{os.environ['PATH']}")
+        failed = direct(ok=False, PATH=f"{stubdir}:{os.environ['PATH']}")
         assert "conntrack deletion failed" in failed.stderr
-        assert "drop" in table("gofro_guard")
-    print("PASS cleanup distinguishes zero-match from genuine errors and leaves startup guard armed on failure", flush=True)
+        check_direct()
+    print("PASS cleanup distinguishes zero-match from errors without blocking LAN forwarding", flush=True)
 PY

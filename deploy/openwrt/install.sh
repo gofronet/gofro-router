@@ -106,7 +106,7 @@ link_runtime() {
 		usr/libexec/gofro/mode \
 		usr/libexec/gofro/network \
 		usr/libexec/gofro/dns-flows \
-		usr/libexec/gofro/guard \
+		usr/libexec/gofro/direct \
 		usr/libexec/gofro/onboarding \
 		usr/libexec/gofro/service \
 		usr/libexec/gofro/transaction \
@@ -118,7 +118,6 @@ link_runtime() {
 		usr/share/gofro/geoip.dat \
 		usr/share/gofro/GEODATA-LICENSES.md \
 		etc/init.d/gofro-recover \
-		etc/init.d/gofro-guard \
 		etc/init.d/gofro-onboarding \
 		etc/init.d/gofro-agent \
 		etc/init.d/gofro-core \
@@ -129,8 +128,8 @@ link_runtime() {
 		destination=/$path
 		mkdir -p "/$(dirname "$path")"
 		target=$CURRENT/$path
-		case "$path" in usr/libexec/gofro/guard|usr/libexec/gofro/dns-flows|etc/init.d/gofro-guard)
-			# Pin guard dependencies so they survive a rollback.
+		case "$path" in usr/libexec/gofro/direct|usr/libexec/gofro/dns-flows)
+			# Keep native forwarding recovery available across rollback.
 			target=$release/$path
 			if [ -L "$destination" ]; then
 				existing="$(readlink "$destination")"
@@ -190,8 +189,6 @@ rollback_update() {
 	VERSION=${ROLLBACK##*/}
 	write_version "$VERSION" || return 1
 	restart_services || return 1; healthy || return 1
-	# Health is not a runtime reconciliation witness, including after rollback to v15.
-	# Only the current agent's successful full reconcile may clear gofro_guard.
 	clear_pending || return 1; rm -rf "$BACKUP" || return 1
 	ln -sf /etc/init.d/gofro-finalize "$RC_D/S99gofro-finalize" || return 1
 	rm -f "$RC_D/S08gofro-recover" || return 1; "$RECOVER_INIT" disable || return 1; "$RECOVER_INIT" enable || return 1; sync
@@ -221,7 +218,6 @@ configure_vpn_zone() {
 }
 
 restart_services() {
-	/etc/init.d/gofro-guard enable || return 1
 	/etc/init.d/gofro-agent disable || return 1
 	/etc/init.d/gofro-agent enable || return 1
 	/etc/init.d/gofro-agent restart
@@ -229,8 +225,7 @@ restart_services() {
 
 init_security() {
 	chmod 700 /etc/gofro || return 1
-	/etc/init.d/gofro-guard enable || return 1
-	snapshot="$(/usr/libexec/gofro/guard prepare)" || return 1
+	snapshot="$(/usr/libexec/gofro/direct prepare)" || return 1
 	device="$(printf '%s' "$snapshot" | jsonfilter -e '@.device')" || return 1
 	subnet="$(printf '%s' "$snapshot" | jsonfilter -e '@.subnet')" || return 1
 	/usr/libexec/gofro/mode check "$device" "$subnet" || return 1
@@ -247,7 +242,7 @@ status_healthy() {
 	[ ! -e /etc/gofro/routing-legacy.json ] || return 1
 	tables="$(nft list tables)" || return 1
 	if printf '%s\n' "$tables" | grep -Eq '^table inet gofro_guard[[:space:]]*$'; then
-		echo 'warning: runtime guard retained; forwarding may be blocked even after restoring the old release' >&2
+		echo 'error: obsolete blocking table is still installed' >&2
 		return 1
 	fi
 	vpn_enabled="$(jsonfilter -i "$STATUS_FILE" -e '@.vpn_enabled' 2>/dev/null)"
@@ -286,10 +281,10 @@ enough_space() {
 
 prune_releases() {
 	[ -d "$RELEASES" ] || return 0
-	guard_release="$(readlink /usr/libexec/gofro/guard 2>/dev/null || true)"
-	guard_release=${guard_release%/usr/libexec/gofro/guard}
+	direct_release="$(readlink /usr/libexec/gofro/direct 2>/dev/null || true)"
+	direct_release=${direct_release%/usr/libexec/gofro/direct}
 	for old_release in "$RELEASES"/*; do
-		if [ "$old_release" = "$guard_release" ] || [ "$old_release" = "$1" ] || { [ -n "$2" ] && [ "$old_release" = "$2" ]; }; then
+		if [ "$old_release" = "$direct_release" ] || [ "$old_release" = "$1" ] || { [ -n "$2" ] && [ "$old_release" = "$2" ]; }; then
 			continue
 		fi
 		rm -rf "$old_release"
@@ -345,14 +340,13 @@ for path in \
 	usr/sbin/gofro-update \
 	usr/libexec/gofro/update \
 	usr/libexec/gofro/network \
-	usr/libexec/gofro/guard \
+	usr/libexec/gofro/direct \
 	usr/libexec/gofro/dns-flows \
 	usr/libexec/gofro/mode \
 	usr/libexec/gofro/onboarding \
 	usr/share/gofro/geosite.dat \
 	usr/share/gofro/geoip.dat \
 	etc/init.d/gofro-recover \
-	etc/init.d/gofro-guard \
 	etc/init.d/gofro-onboarding \
 	etc/init.d/gofro-agent \
 	etc/init.d/gofro-core \
@@ -381,7 +375,7 @@ release=$RELEASES/$VERSION
 pending=
 [ ! -e /etc/gofro/routing-legacy.json ] || die 'unexpected routing history; check the installation'
 # Install security-validation dependencies before activation OR pending recovery.
-# OpenWrt does not ship stat by default; guard/transaction/service require it.
+# OpenWrt does not ship stat by default; direct/transaction/service require it.
 if [ "$mode" = install ]; then
 	set -- ca-bundle conntrack coreutils-stat dnsmasq firewall4 ip-full jq jsonfilter kmod-tun \
 		openssl-util openssh-client openssh-client-utils openssh-keygen sshpass uclient-fetch uhttpd
@@ -389,6 +383,21 @@ if [ "$mode" = install ]; then
 else
 	[ -n "$previous" ] || die 'Gofro is not installed'
 	ensure_packages conntrack coreutils-stat ip-full jq jsonfilter kmod-tun openssh-client openssh-client-utils openssh-keygen sshpass
+fi
+
+# Fail before taking down a working controller. The standalone client's
+# parser cannot validate the controller envelope, active server or rules.
+if [ "$mode" = update ] && [ ! -s "$PENDING" ]; then
+	"$ROOTFS/usr/bin/gofro-agent" --check-config --config /etc/gofro/controller.json \
+		--geosite "$ROOTFS/usr/share/gofro/geosite.dat" --geoip "$ROOTFS/usr/share/gofro/geoip.dat" ||
+		die 'the new agent cannot load the current controller'
+fi
+
+# Retire old prerelease start/stop links without executing the blocking
+# service. Published Core releases always ship the Direct recovery helper.
+if [ -L /etc/init.d/gofro-guard ]; then
+	rm -f "$RC_D"/[SK][0-9][0-9]gofro-guard /etc/init.d/gofro-guard /usr/libexec/gofro/guard
+	nft destroy table inet gofro_guard
 fi
 
 if [ "${GOFRO_STAGED_BUNDLE:-}" = "$BUNDLE" ] &&
@@ -439,7 +448,7 @@ if [ "$previous" = "$release" ]; then
 	echo "Gofro $VERSION is already installed"
 	exit 0
 fi
-[ "$release" != "${guard_release:-}" ] || die 'this release is pinned by the boot guard; recover it instead of replacing its files'
+[ "$release" != "${direct_release:-}" ] || die 'this release contains the active recovery helper'
 [ "$mode" != install ] || [ ! -s /etc/gofro/install-pending ] || die 'resume the pending installation using the same release'
 if [ "$mode" = install ] && [ -n "$previous" ] && [ -e /etc/gofro/version ]; then
 	die 'Gofro is already installed; run gofro-update'

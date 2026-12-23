@@ -140,7 +140,7 @@ TCP segmentation on the outer connection follows the WAN route. The agent
 sets the inner MSS limit to 1460 for Core and 1240 only for connections
 marked for WARP, in both directions. `kmod-tun`
 and the direct firewall device match are required even when netifd is down.
-The controller starts Core under procd after installing the routing guard;
+The controller starts Core under procd while LAN forwarding uses Direct;
 do not enable a separate boot-time Core instance. The runtime profile under
 `/tmp/gofro-core` is private and is recreated from the controller configuration.
 The optional `gofro.main.core_upload_mbps` limits outgoing inner IP traffic
@@ -169,31 +169,36 @@ retrying; the panel never automatically repeats the password-change request.
 The one-time setup window only creates the administrator and configures VPN.
 Network settings are not part of the Gofro UI.
 
-## Guard and maintenance
+## Direct fallback and maintenance
 
-`gofro-guard` boots at `START=18`, before OpenWrt network/WAN startup. It uses
-the persisted root-owned `/etc/gofro/guard-device` (`0600`, directory `0700`),
-without needing ubus or a LAN address for enforcement. It reads the committed
-controller exclusions, synchronizes both owned nft sets atomically, and blocks
-all other LAN egress until a compatible agent completes a full reconcile.
-Stopping the agent rearms the guard, removes only the exactly recognized DNS
-redirect chain, and cleans up owned DNS conntrack flows. Stopping the service
-is not a way to bypass VPN policy for non-excluded devices.
+Boot, agent shutdown and VPN failure leave traffic on the provider route,
+including DNS and WARP destinations. Sites may see the WAN address. An outage
+bypasses even explicit Block rules; switching VPN off in the panel retains
+those rules while the agent is healthy. If only WARP fails, its destinations
+go Direct and normal VPN connections continue. A working WAN is required.
 
-DNS cleanup runs after enforcement is published. Its legacy-flow cleanup uses
+Every two seconds the agent checks for a fresh Core status, a responsive
+channel, `gt0` and a DNS response through the marked route. The `policy_live`
+and `warp_live` nft sets expire six seconds after the last renewal. An empty
+policy set bypasses interception and IPv6 filtering. The `fake_to_real` map
+keeps cached addresses usable. A second procd instance, `dns_cleanup`, retires
+stale DNS and NAT bindings even if the agent hangs. During an exit change a
+TCP session may need to reconnect. The agent resumes routing after verification.
+
+The Direct helper records the LAN interface in `/etc/gofro/lan-device`.
+Cleanup of older DNS redirects uses
 current LAN addresses (IPv4 and IPv6, including link-local, ULA and GUA), never
 client discovery/ARP. At early boot, a successful validated `ip -j link show`
 dump can prove the LAN device is absent. Marked-flow cleanup still runs; only
 address-based legacy cleanup is deferred until the device exists. Thus START=08
-pending recovery can finish before LAN creation with the guard armed. Genuine
+pending recovery can finish before LAN creation. Genuine
 netlink/cleanup errors fail the operation rather than masquerading as zero
 matches. No whole-conntrack flush is used.
 
 Address renumbering on the same LAN device is supported. Manual LAN device or
-zone reassignment requires coordinated maintenance with forwarding kept
-blocked, not just editing Gofro state. Normal fw4 reload preserves Gofro's
-owned tables; `fw4 stop` or flushing the entire ruleset removes protection and
-also requires coordinated maintenance before WAN forwarding resumes.
+zone reassignment requires a new network validation and agent restart.
+Normal fw4 reload preserves Gofro's tables. Avoid flushing the entire ruleset:
+this removes the native firewall and the DNAT map for cached FakeDNS answers.
 
 ### Activation and recovery
 
@@ -207,8 +212,7 @@ priorities 80 and 81 before enabling the VPN.
 
 On interrupted update, `S08gofro-recover` restores the previous release and
 installer-owned changes before LAN creation. `S99gofro-finalize` checks service
-health after boot. If the guard still points at a candidate, keep that release
-directory intact. Do not remove the guard or replace its files. Diagnose
+health after boot. Keep both release directories intact during recovery. Diagnose
 the first failure with `logread`, `nft list tables`, `ip -4 -N rule show`,
 `ip -4 -N route show table 100` and the loopback health endpoint:
 
@@ -219,13 +223,12 @@ uclient-fetch -O - http://127.0.0.1:8080/healthz
 ## Update
 Run `gofro-update` as root or check for updates in **Settings**.
 Optional automatic checks run every six hours. The updater
-verifies the signed manifest and checksum, then switches to the new version. A
+verifies the signed manifest and checksum. The candidate runs `--check-config`
+on the full saved controller before the running agent is stopped. A
 failed health check restores the previous release; an interrupted update is
 rolled back on boot. It upgrades Gofro only, never OpenWrt firmware. Files in
 `/etc/config/gofro` and `/etc/gofro` are preserved.
 
-A failed rollback may restore management access while
-forwarding remains blocked until a compatible agent completes a full reconcile.
-A live panel is not proof of recovery: the new agent reports degraded health
-as HTTP `503`, and finalization refuses a retained guard rather than declaring
-the rollback healthy. Do not clear the guard manually to force success.
+The agent reports a failed routing configuration as HTTP `503` and retries
+with Direct forwarding. Check actual DNS resolution and egress addresses
+after an update or rollback, including WARP when configured.

@@ -8,12 +8,10 @@ DEFAULT_BASE_URL=https://github.com/gofronet/gofro-router/releases/latest/downlo
 BASE_URL=${GOFRO_RELEASE_URL:-$DEFAULT_BASE_URL}
 GITHUB_API=https://api.github.com/repos/gofronet/gofro-router
 RELEASE_TAG=
-GITHUB_ASSETS_CIDR=185.199.108.0/22
 KEY=/etc/gofro/update-public.pem
 LOCK=/tmp/gofro-update.lock
 LOCKED=
 TMP=
-ASSET_ROUTE=
 STAGING_BASE=/usr/lib/gofro
 
 die() {
@@ -22,7 +20,6 @@ die() {
 }
 
 cleanup() {
-	[ -z "$ASSET_ROUTE" ] || ip route del "$GITHUB_ASSETS_CIDR" dev "$ASSET_ROUTE" 2>/dev/null || true
 	[ -z "$TMP" ] || rm -rf "$TMP"
 	[ -z "$LOCKED" ] || rmdir "$LOCK" 2>/dev/null || true
 }
@@ -65,18 +62,6 @@ write_public_key() {
 MCowBQYDK2VwAyEA49UWlsfVa3Coq+iY4WJSf5UPQEwC6nalT/CeOy+gdvk=
 -----END PUBLIC KEY-----
 EOF
-}
-
-route_release_assets() {
-	[ "$mode" = update ] || return 0
-	[ "$BASE_URL" = "$DEFAULT_BASE_URL" ] || return 0
-	interface="$(uci -q get gofro.main.interface || echo gt0)"
-	[ "$interface" = gt0 ] || return 1
-	ip link show "$interface" >/dev/null 2>&1 || return 0
-	# ponytail: The ISP blocks GitHub's current assets CIDR; update this if GitHub moves it.
-	if ip route add "$GITHUB_ASSETS_CIDR" dev "$interface" 2>/dev/null; then
-		ASSET_ROUTE=$interface
-	fi
 }
 
 release_metadata() {
@@ -201,7 +186,8 @@ if [ "$mode" = install ]; then
 	KEY=$TMP/update-public.pem
 	write_public_key "$KEY"
 fi
-route_release_assets
+# Use the router's own default route. A main-table route through gt0 would
+# override Direct for LAN clients even if a download hangs or is killed.
 release_metadata
 
 download_asset "$MANIFEST" 60 "$TMP/$MANIFEST"
@@ -217,7 +203,7 @@ archive="$(jsonfilter -i "$TMP/$MANIFEST" -e '@.archive')"
 sha256="$(jsonfilter -i "$TMP/$MANIFEST" -e '@.sha256')"
 [ "$schema" = 1 ] || die 'release schema is invalid'
 valid_version "$version" || die 'release version is invalid'
-[ "$version" = 0.6.0 ] || version_newer "$version" 0.6.0 || die 'a Core release is required'
+[ "$version" = 0.6.0 ] || version_newer "$version" 0.6.0 || die "a Core release is required (0.6.0 or newer; found $version)"
 [ -z "$RELEASE_TAG" ] || [ "$RELEASE_TAG" = "v$version" ] || die 'signed manifest does not match selected release'
 [ "$target" = "$TARGET" ] || die 'release target is invalid'
 [ "$archive" = "$ARCHIVE" ] || die 'release archive is invalid'
