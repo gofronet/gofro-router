@@ -186,7 +186,7 @@ sh "$FS/bundle/install.sh" > "$FS/output" 2>&1
 core_check
 printf 'PASS Core installation survives an interrupted setup and an unflagged retry\n'
 core_previous() {
-	# Model an earlier Core release, including its pinned boot dependencies.
+	# Model the Direct prerelease that pinned both cleanup helpers by version.
 	printf 'server\n' > "$FS/etc/gofro/onboarding-state"
 	printf 'password-hash\n' > "$FS/etc/gofro/admin-password"
 	old=$FS/usr/lib/gofro/releases/0.6.0
@@ -196,6 +196,19 @@ core_previous() {
 		ln -sf "$old/$path" "$FS/$path"
 	done
 	printf '0.6.0\n' > "$FS/etc/gofro/version"
+}
+retry_after_rollback() {
+	[ ! -e "$FS/usr/lib/gofro/releases/0.6.1" ]
+	[ ! -e "$FS/etc/gofro/update-0.6.1" ]
+	for path in usr/libexec/gofro/direct usr/libexec/gofro/dns-flows; do
+		[ "$(readlink "$FS/$path")" = "$FS/usr/lib/gofro/current/$path" ]
+		[ -x "$FS/$path" ]
+	done
+	[ -x "$FS/etc/rc.d/S08gofro-recover" ]
+	[ -x "$FS/etc/rc.d/S99gofro-finalize" ]
+	sh "$FS/bundle/install.sh" --update > "$FS/output" 2>&1
+	[ "$(cat "$FS/etc/gofro/version")" = 0.6.1 ]
+	core_check
 }
 core_previous
 uci set network.gt0=interface
@@ -234,6 +247,8 @@ sh "$FS/etc/rc.d/S99gofro-finalize" boot
 [ ! -e "$FS/etc/gofro/update-previous" ]
 core_check
 printf 'PASS Core boot recovery restores the previous release without network commits\n'
+retry_after_rollback
+echo 'PASS interrupted update frees candidate space and permits a retry of the same version'
 
 fresh incompatible
 printf '0.5.28\n' > "$FS/etc/gofro/version"
@@ -254,6 +269,29 @@ upgrade() {
 	: > "$FS/commands"
 	: > "$FS/services"
 }
+upgrade incompatible-prerelease
+mv "$old/usr/libexec/gofro/direct" "$old/usr/libexec/gofro/guard"
+ln -s "$old/usr/libexec/gofro/guard" "$FS/usr/libexec/gofro/guard"
+ln -s "$old/etc/init.d/gofro-agent" "$FS/etc/init.d/gofro-guard"
+for installer in "$FS/bundle/install.sh" "$FS/bundle/root/usr/sbin/gofro-update"; do
+	case "$installer" in */install.sh) fails sh "$installer" --update ;; *) fails sh "$installer" ;; esac
+	grep -Fq 'requires a fresh installation' "$FS/output"
+	[ -x "$FS/usr/libexec/gofro/guard" ] && [ -L "$FS/etc/init.d/gofro-guard" ]
+	[ "$(readlink "$FS/usr/lib/gofro/current")" = "$old" ]
+	[ ! -s "$FS/services" ] && [ ! -e "$FS/etc/gofro/update-previous" ]
+	if grep -Eq '^apk:|^uci:commit |^uclient-fetch:|^nft:' "$FS/commands"; then exit 1; fi
+done
+echo 'PASS incompatible prerelease is rejected before touching its service dependencies'
+upgrade protect-current
+mkdir "$FS/etc/gofro/update-0.6.0"
+fails "$FS/usr/libexec/gofro/transaction" finish-rollback "$FS/etc/gofro/update-0.6.0" "$old"
+[ -d "$FS/etc/gofro/update-0.6.0" ] && [ -x "$old/usr/bin/gofro-agent" ]
+ln -sf "$FS/bin/id" "$FS/usr/libexec/gofro/direct"
+fails sh "$FS/bundle/install.sh" --update
+grep -Fq 'unexpected helper link' "$FS/output"
+[ "$(readlink "$FS/usr/libexec/gofro/direct")" = "$FS/bin/id" ]
+[ ! -s "$FS/services" ]
+echo 'PASS rollback cleanup protects the active release and installation leaves foreign links alone'
 upgrade bad-controller
 : > "$FS/reject-controller"
 fails sh "$FS/bundle/install.sh" --update
@@ -279,6 +317,9 @@ for fault in health apply; do
 	[ ! -e "$FS/etc/gofro/update-previous" ]
 	diff -ru "$FS/before" "$FS/uci"
 	printf 'PASS failed %s rolls back the release and preserves UCI\n' "$fault"
+	unset BAD_HEALTH FAIL_MATCH
+	retry_after_rollback
+	printf 'PASS same version can be retried after failed %s\n' "$fault"
 done
 for recovery in updater installer; do
 	upgrade "recovery-$recovery"

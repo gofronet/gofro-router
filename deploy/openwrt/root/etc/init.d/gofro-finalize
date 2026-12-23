@@ -59,15 +59,9 @@ finalize_rollback() {
 	count=0
 	while [ "$count" -lt 30 ]; do
 		if uclient-fetch -q -T 2 -O "$status_file" 'http://127.0.0.1:8080/healthz' 2>/dev/null && install_status_healthy "$version"; then
-			# Finalize only after the restored controller has started.
-			rm -f "$pending" "$status_file" "$state_dir/update-restored" || return 1
-			sync || return 1
-			rm -rf "$backup" || return 1
-			ln -sf /etc/init.d/gofro-finalize "${RC_D:-/etc/rc.d}/S99gofro-finalize" || return 1
-			rm -f "${RC_D:-/etc/rc.d}/S08gofro-recover" || return 1
-			"${RECOVER_INIT:-/etc/init.d/gofro-recover}" disable || return 1
-			"${RECOVER_INIT:-/etc/init.d/gofro-recover}" enable || return 1; sync
-			return 0
+			rm -f "$status_file" || return 1
+			"$backup/restore" finish-rollback "$backup" "$previous"
+			return $?
 		fi
 		count=$((count + 1)); sleep 1
 	done

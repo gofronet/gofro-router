@@ -6,7 +6,7 @@ bundle from OpenWrt's `DISTRIB_ARCH`.
 
 Gofro Core requires fresh installations of v0.6.0 or later on both nodes.
 Back up existing devices and retain recovery access. Incompatible installations
-are rejected, including a direct upgrade from v0.5.x. Check the published
+are rejected, including v0.5.x and test builds without Direct recovery. Check the published
 Latest before using the command below. See [release qualification](../../RELEASING.md)
 for testing unpublished packages.
 
@@ -226,8 +226,11 @@ Optional automatic checks run every six hours. The updater
 verifies the signed manifest and checksum. The candidate runs `--check-config`
 on the full saved controller before the running agent is stopped. A
 failed health check restores the previous release; an interrupted update is
-rolled back on boot. It upgrades Gofro only, never OpenWrt firmware. Files in
-`/etc/config/gofro` and `/etc/gofro` are preserved.
+rolled back on boot. Direct and DNS cleanup follow the active release during
+both activation and recovery. Once the restored service passes its health
+check, the installer resets the boot links and removes the failed release
+to make room for a retry of the same version. The updater preserves OpenWrt
+firmware and settings in `/etc/config/gofro` and `/etc/gofro`.
 
 The agent reports a failed routing configuration as HTTP `503` and retries
 with Direct forwarding. Check actual DNS resolution and egress addresses

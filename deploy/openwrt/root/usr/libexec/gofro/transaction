@@ -129,4 +129,41 @@ restore() {
 	sync
 }
 
-case "${1:-}" in snapshot) snapshot "$2" ;; restore) restore "$2" ;; panel-check) panel_check ;; panel-apply) panel_apply ;; *) exit 2 ;; esac
+# Both live and boot recovery call this copy from the snapshot only after
+# checking the restored service. Free space for the next download without
+# removing the active release or leaving any boot links on the failed one.
+finish_rollback() {
+	app_root=${APP_ROOT:-/usr/lib/gofro}
+	rc=${RC_D:-/etc/rc.d}
+	backup=$1
+	failed=${backup#"$state_dir/update-"}
+	case "$failed" in ''|*[!0-9.]*) exit 1 ;; esac
+	printf '%s\n' "$failed" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+	[ "$backup" = "$state_dir/update-$failed" ]
+	[ -d "$backup" ] && [ ! -L "$backup" ] || exit 1
+	[ "$(readlink "$app_root/current")" = "$2" ]
+	[ "$2" = "$app_root/releases/${2##*/}" ]
+	[ -d "$2" ] && [ ! -L "$2" ] || exit 1
+	[ "$2" != "$app_root/releases/$failed" ]
+	for service in S08gofro-recover S99gofro-finalize; do
+		tmp=$rc/.$service.$$
+		[ -x "/etc/init.d/${service#S??}" ]
+		rm -f "$tmp"
+		ln -s "/etc/init.d/${service#S??}" "$tmp"
+		mv -fT "$tmp" "$rc/$service"
+	done
+	sync
+	rm -rf "$app_root/releases/$failed"
+	rm -f "$state_dir/update-previous" "$state_dir/update-restored"
+	sync
+	rm -rf "$backup"
+}
+
+case "${1:-}" in
+	snapshot) snapshot "$2" ;;
+	restore) restore "$2" ;;
+	finish-rollback) finish_rollback "$2" "$3" ;;
+	panel-check) panel_check ;;
+	panel-apply) panel_apply ;;
+	*) exit 2 ;;
+esac

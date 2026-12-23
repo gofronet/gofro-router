@@ -154,6 +154,10 @@ enough_memory "$MEMORY_KIB" || die 'Gofro Core requires at least 80 MiB RAM visi
 # Never execute activation or recovery against a different installation layout.
 if [ -e /etc/gofro/layout ]; then
 	[ "$(cat /etc/gofro/layout)" = core-v1 ] || die 'unsupported Gofro installation layout'
+	if [ -L /usr/lib/gofro/current ] && { [ ! -x /usr/lib/gofro/current/usr/libexec/gofro/direct ] ||
+		[ ! -x /usr/lib/gofro/current/usr/libexec/gofro/dns-flows ]; }; then
+		die 'Gofro Core requires a fresh installation: the installed release lacks Direct recovery'
+	fi
 elif [ "$mode" = update ] || [ -L /usr/lib/gofro/current ] || [ -e /etc/gofro/version ] ||
 	[ -e /etc/gofro/openwrt-owned-v16 ] || [ -e /etc/gofro/controller.json ] || [ -e /etc/gofro/update-previous ]; then
 	die 'Gofro Core requires a fresh installation'

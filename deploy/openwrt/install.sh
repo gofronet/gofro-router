@@ -90,13 +90,32 @@ binary_version() {
 	echo "$reported"
 }
 
-switch_current() {
+replace_link() {
 	CURRENT_TMP=$APP_ROOT/current.new.$$
 	rm -f "$CURRENT_TMP"
 	ln -s "$1" "$CURRENT_TMP" || return 1
-	mv -fT "$CURRENT_TMP" "$CURRENT" || return 1
+	mv -fT "$CURRENT_TMP" "$2" || return 1
 	sync || return 1
 	CURRENT_TMP=
+}
+
+switch_current() {
+	replace_link "$1" "$CURRENT"
+}
+
+use_current_helpers() {
+	# Some Direct test builds linked these two files to a specific release.
+	# They must switch and roll back atomically with the agent that invokes them.
+	for path in usr/libexec/gofro/direct usr/libexec/gofro/dns-flows; do
+		destination=/$path
+		existing="$(readlink "$destination")" || die "missing helper link: $destination"
+		[ "$existing" != "$CURRENT/$path" ] || continue
+		existing_release=${existing%/"$path"}
+		if [ "$existing" != "$existing_release/$path" ] || ! valid_release "$existing_release"; then
+			die "unexpected helper link: $destination"
+		fi
+		replace_link "$CURRENT/$path" "$destination"
+	done
 }
 
 link_runtime() {
@@ -128,15 +147,6 @@ link_runtime() {
 		destination=/$path
 		mkdir -p "/$(dirname "$path")"
 		target=$CURRENT/$path
-		case "$path" in usr/libexec/gofro/direct|usr/libexec/gofro/dns-flows)
-			# Keep native forwarding recovery available across rollback.
-			target=$release/$path
-			if [ -L "$destination" ]; then
-				existing="$(readlink "$destination")"
-				existing_release=${existing%/"$path"}
-				if [ "$existing" = "$existing_release/$path" ] && valid_release "$existing_release"; then ln -sf "$target" "$destination"; continue; fi
-			fi ;;
-		esac
 		if [ -L "$destination" ] && [ "$(readlink "$destination")" = "$target" ]; then
 			continue
 		fi
@@ -189,9 +199,7 @@ rollback_update() {
 	VERSION=${ROLLBACK##*/}
 	write_version "$VERSION" || return 1
 	restart_services || return 1; healthy || return 1
-	clear_pending || return 1; rm -rf "$BACKUP" || return 1
-	ln -sf /etc/init.d/gofro-finalize "$RC_D/S99gofro-finalize" || return 1
-	rm -f "$RC_D/S08gofro-recover" || return 1; "$RECOVER_INIT" disable || return 1; "$RECOVER_INIT" enable || return 1; sync
+	"$BACKUP/restore" finish-rollback "$BACKUP" "$ROLLBACK"
 }
 
 transaction() {
@@ -281,10 +289,8 @@ enough_space() {
 
 prune_releases() {
 	[ -d "$RELEASES" ] || return 0
-	direct_release="$(readlink /usr/libexec/gofro/direct 2>/dev/null || true)"
-	direct_release=${direct_release%/usr/libexec/gofro/direct}
 	for old_release in "$RELEASES"/*; do
-		if [ "$old_release" = "$direct_release" ] || [ "$old_release" = "$1" ] || { [ -n "$2" ] && [ "$old_release" = "$2" ]; }; then
+		if [ "$old_release" = "$1" ] || { [ -n "$2" ] && [ "$old_release" = "$2" ]; }; then
 			continue
 		fi
 		rm -rf "$old_release"
@@ -322,6 +328,10 @@ fi
 # Never execute activation or recovery against a different installation layout.
 if [ -e /etc/gofro/layout ]; then
 	[ "$(cat /etc/gofro/layout)" = core-v1 ] || die 'unsupported Gofro installation layout'
+	if [ -L /usr/lib/gofro/current ] && { [ ! -x /usr/lib/gofro/current/usr/libexec/gofro/direct ] ||
+		[ ! -x /usr/lib/gofro/current/usr/libexec/gofro/dns-flows ]; }; then
+		die 'Gofro Core requires a fresh installation: the installed release lacks Direct recovery'
+	fi
 elif [ "$mode" = update ] || [ -L /usr/lib/gofro/current ] || [ -e /etc/gofro/version ] ||
 	[ -e /etc/gofro/openwrt-owned-v16 ] || [ -e /etc/gofro/controller.json ] || [ -e /etc/gofro/update-previous ]; then
 	die 'Gofro Core requires a fresh installation'
@@ -393,13 +403,6 @@ if [ "$mode" = update ] && [ ! -s "$PENDING" ]; then
 		die 'the new agent cannot load the current controller'
 fi
 
-# Retire old prerelease start/stop links without executing the blocking
-# service. Published Core releases always ship the Direct recovery helper.
-if [ -L /etc/init.d/gofro-guard ]; then
-	rm -f "$RC_D"/[SK][0-9][0-9]gofro-guard /etc/init.d/gofro-guard /usr/libexec/gofro/guard
-	nft destroy table inet gofro_guard
-fi
-
 if [ "${GOFRO_STAGED_BUNDLE:-}" = "$BUNDLE" ] &&
 	[ "$(stat -c '%d' "$ROOTFS")" = "$(stat -c '%d' /usr/lib)" ]; then
 	CONSUME_ROOT=1
@@ -409,7 +412,21 @@ if [ -s "$PENDING" ]; then
 	[ "$mode" = update ] || die 'a pending update must be recovered before installing'
 	read_pending || die 'pending update is invalid'
 	valid_release "$pending" || die 'pending update is invalid'
+	if [ ! -x "$pending/usr/libexec/gofro/direct" ] || [ ! -x "$pending/usr/libexec/gofro/dns-flows" ]; then
+		die 'pending rollback lacks Direct recovery'
+	fi
 	[ -d "$pending_backup" ] || die 'pending update is invalid'
+fi
+
+if [ "$mode" = update ]; then use_current_helpers; fi
+
+# Only stale links can remain here: the active release supports Direct.
+if [ -L /etc/init.d/gofro-guard ]; then
+	rm -f "$RC_D"/[SK][0-9][0-9]gofro-guard /etc/init.d/gofro-guard /usr/libexec/gofro/guard
+	nft destroy table inet gofro_guard
+fi
+
+if [ -n "$pending" ]; then
 	ROLLBACK=$pending
 	BACKUP=$pending_backup
 	rollback_update || die 'pending update restoration failed; do not restart Gofro until recovery succeeds'
@@ -448,7 +465,6 @@ if [ "$previous" = "$release" ]; then
 	echo "Gofro $VERSION is already installed"
 	exit 0
 fi
-[ "$release" != "${direct_release:-}" ] || die 'this release contains the active recovery helper'
 [ "$mode" != install ] || [ ! -s /etc/gofro/install-pending ] || die 'resume the pending installation using the same release'
 if [ "$mode" = install ] && [ -n "$previous" ] && [ -e /etc/gofro/version ]; then
 	die 'Gofro is already installed; run gofro-update'
